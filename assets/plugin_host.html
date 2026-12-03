@@ -1,1 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>plugin host</title>
+</head>
+<body style="margin:0;background:#f5f6fa">
+<script>
+(function () {
+  'use strict';
 
+  /* ================= 与 Dart 通信 ================= */
+  function callDart(type, payload) {
+    return new Promise(function (resolve) {
+      (function tick() {
+        if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+          window.flutter_inappwebview
+            .callHandler('host', Object.assign({ type: type }, payload || {}))
+            .then(resolve, function (e) { resolve({ error: String(e) }); });
+        } else {
+          setTimeout(tick, 20);
+        }
+      })();
+    });
+  }
+
+  var quiet = {
+    log: function () {}, info: function () {}, warn: function () {},
+    error: function () {}, debug: function () {}
+  };
+
+  /* ================= axios 垫片：请求全部转给 Dart ================= */
+  function buildUrl(url, params) {
+    if (!params) return url;
+    var u = new URL(url);
+    Object.keys(params).forEach(function (k) {
+      var v = params[k];
+      if (v === undefined || v === null) return;
+      u.searchParams.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+    });
+    return u.toString();
+  }
+
+  function encodeBody(data, headers) {
+    if (data === undefined || data === null) return null;
+    if (typeof data === 'string') return data;
+    if (!headers['Content-Type']) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
+    var pairs = [];
+    Object.keys(data).forEach(function (k) {
+      var v = data[k];
+      if (v === undefined || v === null) return;
+      pairs.push(encodeURIComponent(k) + '=' +
+        encodeURIComponent(typeof v === 'object' ? JSON.stringify(v) : String(v)));
+    });
+    return pairs.join('&');
+  }
+
+  function request(config) {
+    var headers = {};
+    if (config.headers) {
+      Object.keys(config.headers).forEach(function (k) {
+        var v = config.headers[k];
+        if (v !== undefined && v !== null) headers[k] = String(v);
+      });
+    }
+    var body = encodeBody(config.data, headers);
+
+    return callDart('http', {
+      url: buildUrl(config.url, config.params),
+      method: String(config.method || 'get').toUpperCase(),
+      headers: headers,
+      body: body,
+      timeout: config.timeout || 20000
+    }).then(function (res) {
+      if (!res || res.error) throw new Error((res && res.error) || '网络请求失败');
+      var data = res.data;
+      if (typeof data === 'string') {
+        var t = data.trim();
+        if (t.charAt(0) === '{' || t.charAt(0) === '[') {
+          try { data = JSON.parse(t); } catch (e) {}
+        }
+      }
+      return {
+        data: data, status: res.status, statusText: '',
+        headers: res.headers || {}, config: config, url: res.url
+      };
+    });
+  }
+
+  var axios = function (config) { return request(config); };
+  axios.request = request;
+  axios.get = function (u, c) { return request(Object.assign({}, c, { url: u, method: 'get' })); };
+  axios.post = function (u, d, c) { return request(Object.assign({}, c, { url: u, data: d, method: 'post' })); };
+  axios.put = function (u, d, c) { return request(Object.assign({}, c, { url: u, data: d, method: 'put' })); };
+  axios.delete = function (u, c) { return request(Object.assign({}, c, { url: u, method: 'delete' })); };
+  axios.create = function () { return axios; };
+  axios.defaults = { headers: { common: {} } };
+  axios.isAxiosError = function (e) { return !!(e && e.config); };
+
+  /* ================= qs 垫片 ================= */
+  var qs = {
+    stringify: function (obj) {
+      var pairs = [];
+      (function walk(prefix, o) {
+        Object.keys(o).forEach(function (k) {
+          var v = o[k];
+          var key = prefix ? prefix + '[' + k + ']' : k;
+          if (v === undefined || v === null) return;
+          if (typeof v === 'object') walk(key, v);
+          else pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(String(v)));
+        });
+      })('', obj || {});
+      return pairs.join('&');
+    },
+    parse: function (s) {
+      var out = {};
+      String(s || '').split('&').forEach(function (kv) {
+        if (!kv) return;
+        var i = kv.indexOf('=');
+        var k = decodeURIComponent(i < 0 ? kv : kv.slice(0, i));
+        out[k] = i < 0 ? '' : decodeURIComponent(kv.slice(i + 1));
+      });
+      return out;
+    }
+  };
+
+  /* 缺失依赖：用到时报一句听得懂的中文 */
+  function missing(name) {
+    return new Proxy({}, {
+      get: function (_t, prop) {
+        if (prop === '__esModule' || prop === 'then' || prop === 'toJSON') return undefined;
+        throw new Error('该插件依赖 "' + name + '"，当前运行时不支持（缺少 ' + String(prop) + '）');
+      }
+    });
+  }
+
+  function makeRequire(name) {
+    if (name === 'axios') return axios;
+    if (name === 'qs') return qs;
+    if (name === 'crypto-js' || name === 'big-integer' || name === 'he' || name === 'crypto') {
+      return missing(name);
+    }
+    throw new Error('插件 require("' + name + '") 不被支持');
+  }
+
+  /* ================= 插件容器 ================= */
+  var plugins = {};
+
+  window.__hostTryLoad = function (id, code) {
+    try {
+      var mod = { exports: {} };
+      var fn = new Function(
+        'module', 'exports', 'require', 'axios', 'console',
+        code + '\n//# sourceURL=' + id + '.js'
+      );
+      fn(mod, mod.exports, makeRequire, axios, quiet);
+      var exp = mod.exports && mod.exports.__esModule ? mod.exports.default : mod.exports;
+      if (!exp || typeof exp !== 'object') {
+        throw new Error('插件没有导出对象（module.exports 为空）');
+      }
+      plugins[id] = exp;
+      return {
+        ok: true,
+        value: {
+          platform: exp.platform || id,
+          version: exp.version || '',
+          methods: Object.keys(exp).filter(function (k) { return typeof exp[k] === 'function'; })
+        }
+      };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  };
+
+  window.__hostInvokeAndReply = function (reqId, id, method, argsJson) {
+    var fail = function (e) {
+      callDart('result', { id: reqId, ok: false, error: String((e && e.message) || e) });
+    };
+    var plugin = plugins[id];
+    if (!plugin) return fail(new Error('插件未加载：' + id));
+
+    var fn = plugin[method];
+    if (typeof fn !== 'function') return fail(new Error('插件没有实现 ' + method));
+
+    var args;
+    try { args = JSON.parse(argsJson || '[]'); } catch (e) { return fail(new Error('参数解析失败')); }
+
+    Promise.resolve()
+      .then(function () { return fn.apply(plugin, args); })
+      .then(function (data) {
+        callDart('result', { id: reqId, ok: true, data: data === undefined ? null : data });
+      })
+      .catch(fail);
+
+    return true;
+  };
+})();
+</script>
+</body>
+</html>
