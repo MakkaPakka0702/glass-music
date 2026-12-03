@@ -9,18 +9,73 @@ import 'package:permission_handler/permission_handler.dart';
 import 'downloader.dart';
 import 'plugin_host.dart';
 import 'plugin_store.dart';
+import 'search_engine.dart';
 import 'settings.dart';
 
 final ValueNotifier<List<PluginFile>> pluginList =
     ValueNotifier<List<PluginFile>>(const <PluginFile>[]);
-final ValueNotifier<String?> selectedPluginId = ValueNotifier<String?>(null);
+final ValueNotifier<List<SourceRef>> sourceList =
+    ValueNotifier<List<SourceRef>>(const <SourceRef>[]);
+final ValueNotifier<SourceRef?> selectedSource =
+    ValueNotifier<SourceRef?>(null);
 
-Future<void> refreshPlugins() async {
-  final list = await PluginStore.list();
-  pluginList.value = list;
-  final cur = selectedPluginId.value;
-  if (cur == null || !list.any((p) => p.id == cur)) {
-    selectedPluginId.value = list.isEmpty ? null : list.first.id;
+/// 读取插件清单 → 载入每个插件 → 展开成可选的音源列表
+Future<void> refreshSources() async {
+  final files = await PluginStore.list();
+  pluginList.value = files;
+
+  final host = PluginHost.instance;
+  final refs = <SourceRef>[];
+
+  for (final f in files) {
+    try {
+      var meta = host.metaOf(f.id);
+      if (meta == null) {
+        final code = await f.file.readAsString();
+        meta = await host.load(f.id, code);
+      }
+
+      if (meta['kind'] == 'lx') {
+        final srcs = (meta['sources'] as List?) ?? const [];
+        for (final s in srcs) {
+          if (s is! Map) continue;
+          final m = s.cast<String, dynamic>();
+          final qs = ((m['qualitys'] as List?) ?? const [])
+              .map((e) => '$e')
+              .toList();
+          refs.add(SourceRef(
+            pluginId: f.id,
+            kind: 'lx',
+            platform: '${m['key']}',
+            label: '${m['name'] ?? m['key']}',
+            qualities: qs.isEmpty ? const ['128k', '320k'] : qs,
+          ));
+        }
+      } else {
+        refs.add(SourceRef(
+          pluginId: f.id,
+          kind: 'musicfree',
+          platform: '',
+          label: '${meta['platform'] ?? f.id}',
+          qualities: const ['128k', '320k', 'flac'],
+        ));
+      }
+    } catch (e) {
+      refs.add(SourceRef(
+        pluginId: f.id,
+        kind: 'error',
+        platform: '',
+        label: '${f.id}（加载失败）',
+        qualities: const [],
+        error: '$e',
+      ));
+    }
+  }
+
+  sourceList.value = refs;
+  final cur = selectedSource.value;
+  if (cur == null || !refs.contains(cur)) {
+    selectedSource.value = refs.isEmpty ? null : refs.first;
   }
 }
 
@@ -78,12 +133,14 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _bootstrap();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
   }
 
   Future<void> _bootstrap() async {
-    await PluginStore.seedDemoIfEmpty();
-    await refreshPlugins();
+    try {
+      await PluginStore.seedDemoIfEmpty();
+      await refreshSources();
+    } catch (_) {}
   }
 
   @override
@@ -173,21 +230,51 @@ class _SearchPageState extends State<_SearchPage> {
       final has = _controller.text.trim().isNotEmpty;
       if (has != _hasText) setState(() => _hasText = has);
     });
-    pluginList.addListener(_onPluginsChanged);
-    selectedPluginId.addListener(_onPluginsChanged);
+    sourceList.addListener(_onChanged);
+    selectedSource.addListener(_onChanged);
   }
 
-  void _onPluginsChanged() {
+  void _onChanged() {
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    pluginList.removeListener(_onPluginsChanged);
-    selectedPluginId.removeListener(_onPluginsChanged);
+    sourceList.removeListener(_onChanged);
+    selectedSource.removeListener(_onChanged);
     _controller.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  Future<List<Map<String, dynamic>>> _doSearch(SourceRef ref, String q) async {
+    if (ref.kind == 'error') {
+      throw Exception(ref.error ?? '该音源加载失败');
+    }
+
+    List<Map<String, dynamic>> items;
+
+    if (ref.isLx) {
+      items = await SearchEngine.search(ref.platform, q, page: 1);
+    } else {
+      final res =
+          await PluginHost.instance.invoke(ref.pluginId, 'search', [q, 1, 'music']);
+      final rawList = res is Map ? res['data'] : res;
+      items = <Map<String, dynamic>>[];
+      if (rawList is List) {
+        for (final e in rawList) {
+          if (e is Map) items.add(e.cast<String, dynamic>());
+        }
+      }
+    }
+
+    for (final it in items) {
+      it['_source'] = ref.platform;
+      if (it['qualities'] == null || (it['qualities'] as List).isEmpty) {
+        it['qualities'] = ref.qualities.map((t) => {'type': t}).toList();
+      }
+    }
+    return items;
   }
 
   Future<void> _runSearch() async {
@@ -195,19 +282,14 @@ class _SearchPageState extends State<_SearchPage> {
     final q = _controller.text.trim();
     if (q.isEmpty) return;
 
-    final plugins = pluginList.value;
-    if (plugins.isEmpty) {
+    final ref = selectedSource.value;
+    if (ref == null) {
       setState(() {
-        _error = '还没有音源插件，去「设置」页添加一个 .js 音源';
+        _error = '还没有音源，去「设置」页导入 .js 插件';
         _searched = true;
       });
       return;
     }
-
-    final target = plugins.firstWhere(
-      (p) => p.id == selectedPluginId.value,
-      orElse: () => plugins.first,
-    );
 
     setState(() {
       _loading = true;
@@ -217,22 +299,7 @@ class _SearchPageState extends State<_SearchPage> {
     });
 
     try {
-      final host = PluginHost.instance;
-      if (!host.loaded.contains(target.id)) {
-        final code = await target.file.readAsString();
-        await host.load(target.id, code);
-      }
-
-      final res = await host.invoke(target.id, 'search', [q, 1, 'music']);
-      final rawList = res is Map ? res['data'] : res;
-
-      final items = <Map<String, dynamic>>[];
-      if (rawList is List) {
-        for (final e in rawList) {
-          if (e is Map) items.add(e.cast<String, dynamic>());
-        }
-      }
-
+      final items = await _doSearch(ref, q);
       if (!mounted) return;
       setState(() {
         _results = items;
@@ -248,8 +315,8 @@ class _SearchPageState extends State<_SearchPage> {
   }
 
   Future<void> _openQualitySheet(Map<String, dynamic> item) async {
-    final pluginId = selectedPluginId.value;
-    if (pluginId == null) return;
+    final ref = selectedSource.value;
+    if (ref == null) return;
 
     final qs = <String>[];
     final raw = item['qualities'];
@@ -262,7 +329,15 @@ class _SearchPageState extends State<_SearchPage> {
         }
       }
     }
-    if (qs.isEmpty) qs.add('128k');
+    if (qs.isEmpty) qs = List<String>.from(ref.qualities);
+    if (qs.isEmpty) qs = ['128k'];
+
+    const order = ['atmos', 'hires', 'flac24bit', 'flac', '320k', '192k', '128k'];
+    qs.sort((a, b) {
+      final ia = order.indexOf(a);
+      final ib = order.indexOf(b);
+      return (ia < 0 ? 99 : ia).compareTo(ib < 0 ? 99 : ib);
+    });
 
     const labels = {
       '128k': '标准 128k',
@@ -271,6 +346,7 @@ class _SearchPageState extends State<_SearchPage> {
       'flac': '无损 FLAC',
       'flac24bit': 'Hi-Res 24bit',
       'hires': 'Hi-Res',
+      'atmos': '全景声 Atmos',
     };
 
     final picked = await showModalBottomSheet<String>(
@@ -285,13 +361,20 @@ class _SearchPageState extends State<_SearchPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Padding(
-              padding: EdgeInsets.fromLTRB(20, 18, 20, 8),
+              padding: EdgeInsets.fromLTRB(20, 18, 20, 4),
               child: Text(
                 '选择音质下载',
                 style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w600,
                     color: Color(0xFF11151B)),
+              ),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
+                '该音质取不到时会自动降级到更低一档',
+                style: TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8)),
               ),
             ),
             for (final q in qs)
@@ -311,7 +394,7 @@ class _SearchPageState extends State<_SearchPage> {
     );
 
     if (picked != null) {
-      DownloadManager.instance.add(pluginId, item, picked);
+      DownloadManager.instance.add(ref, item, picked);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -323,9 +406,9 @@ class _SearchPageState extends State<_SearchPage> {
   }
 
   Widget _sourceChips() {
-    final plugins = pluginList.value;
+    final refs = sourceList.value;
 
-    if (plugins.isEmpty) {
+    if (refs.isEmpty) {
       return GestureDetector(
         onTap: widget.onOpenSettings,
         behavior: HitTestBehavior.opaque,
@@ -338,7 +421,7 @@ class _SearchPageState extends State<_SearchPage> {
             borderRadius: BorderRadius.circular(10),
           ),
           child: const Text(
-            '还没有音源，点这里去设置页添加 .js 插件',
+            '还没有音源，点这里去设置页导入 .js 插件',
             style: TextStyle(fontSize: 12, color: Color(0xFFB26A00)),
           ),
         ),
@@ -349,28 +432,31 @@ class _SearchPageState extends State<_SearchPage> {
       height: 34,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        itemCount: plugins.length,
+        itemCount: refs.length,
         separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (_, i) {
-          final p = plugins[i];
-          final on = p.id == selectedPluginId.value;
+          final r = refs[i];
+          final on = r == selectedSource.value;
+          final broken = r.kind == 'error';
           return GestureDetector(
-            onTap: () => selectedPluginId.value = p.id,
+            onTap: () => selectedSource.value = r,
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 160),
               padding: const EdgeInsets.symmetric(horizontal: 14),
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: on ? const Color(0xFF2F6BFF) : Colors.white,
+                color: on
+                    ? (broken ? const Color(0xFFC0392B) : const Color(0xFF2F6BFF))
+                    : Colors.white,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: on
-                      ? const Color(0xFF2F6BFF)
+                      ? (broken ? const Color(0xFFC0392B) : const Color(0xFF2F6BFF))
                       : const Color(0x14000000),
                 ),
               ),
               child: Text(
-                p.id,
+                r.label,
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: on ? FontWeight.w600 : FontWeight.w500,
@@ -539,15 +625,13 @@ class _SearchField extends StatelessWidget {
               focusNode: focusNode,
               textInputAction: TextInputAction.search,
               onSubmitted: (_) => onSubmit(),
-              style:
-                  const TextStyle(fontSize: 15, color: Color(0xFF11151B)),
+              style: const TextStyle(fontSize: 15, color: Color(0xFF11151B)),
               cursorHeight: 18,
               decoration: const InputDecoration(
                 isDense: true,
                 border: InputBorder.none,
                 hintText: '搜索歌曲、歌手、专辑',
-                hintStyle:
-                    TextStyle(fontSize: 15, color: Color(0xFFA8AEB8)),
+                hintStyle: TextStyle(fontSize: 15, color: Color(0xFFA8AEB8)),
                 contentPadding: EdgeInsets.zero,
               ),
             ),
@@ -615,8 +699,7 @@ class _EmptyHint extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             const Text('输入关键词开始搜索',
-                style:
-                    TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
+                style: TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
           ],
         ),
       ),
@@ -848,7 +931,7 @@ class _TaskRow extends StatelessWidget {
           ),
           const SizedBox(height: 3),
           Text(
-            '${t.artist} · ${t.quality}',
+            '${t.artist} · ${t.quality} · ${t.source.label}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
@@ -868,7 +951,7 @@ class _TaskRow extends StatelessWidget {
           const SizedBox(height: 6),
           Text(
             statusText,
-            maxLines: 1,
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 11,
@@ -1039,29 +1122,20 @@ class _FilesPageState extends State<_FilesPage> {
                                   border: Border.all(
                                       color: const Color(0x0F000000)),
                                 ),
-                                child: Row(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(name,
-                                              maxLines: 1,
-                                              overflow:
-                                                  TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                  fontSize: 14,
-                                                  color:
-                                                      Color(0xFF11151B))),
-                                          const SizedBox(height: 3),
-                                          Text(_sizeText(size),
-                                              style: const TextStyle(
-                                                  fontSize: 12,
-                                                  color: Color(0xFF9AA0A8))),
-                                        ],
-                                      ),
-                                    ),
+                                    Text(name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontSize: 14,
+                                            color: Color(0xFF11151B))),
+                                    const SizedBox(height: 3),
+                                    Text(_sizeText(size),
+                                        style: const TextStyle(
+                                            fontSize: 12,
+                                            color: Color(0xFF9AA0A8))),
                                   ],
                                 ),
                               );
@@ -1075,7 +1149,7 @@ class _FilesPageState extends State<_FilesPage> {
 }
 
 // ---------------------------------------------------------------------------
-// 设置页（下载设置 + 音源管理）
+// 设置页
 // ---------------------------------------------------------------------------
 
 class _SettingsPage extends StatefulWidget {
@@ -1153,7 +1227,7 @@ class _SettingsPageState extends State<_SettingsPage> {
 
   Future<void> _importFile() => _run(() async {
         final name = await PluginStore.importFile();
-        await refreshPlugins();
+        await refreshSources();
         if (mounted) {
           setState(() => _tip = name == null ? '没有选择文件' : '已导入 $name');
         }
@@ -1190,7 +1264,7 @@ class _SettingsPageState extends State<_SettingsPage> {
 
     await _run(() async {
       final name = await PluginStore.importFromUrl(url);
-      await refreshPlugins();
+      await refreshSources();
       if (mounted) setState(() => _tip = '已导入 $name');
     });
   }
@@ -1223,7 +1297,7 @@ class _SettingsPageState extends State<_SettingsPage> {
               style: const TextStyle(fontSize: 12),
               decoration: const InputDecoration(
                 labelText: '插件代码',
-                hintText: 'module.exports = { ... }',
+                hintText: 'module.exports = { ... } 或 洛雪源',
                 hintStyle: TextStyle(fontSize: 12),
                 border: OutlineInputBorder(),
               ),
@@ -1244,14 +1318,15 @@ class _SettingsPageState extends State<_SettingsPage> {
 
     await _run(() async {
       final name = await PluginStore.importFromText(codeCtl.text, nameCtl.text);
-      await refreshPlugins();
+      await refreshSources();
       if (mounted) setState(() => _tip = '已导入 $name');
     });
   }
 
   Future<void> _delete(PluginFile p) async {
     await PluginStore.delete(p);
-    await refreshPlugins();
+    PluginHost.instance.forget(p.id);
+    await refreshSources();
     if (mounted) setState(() => _tip = '已删除 ${p.id}');
   }
 
@@ -1376,7 +1451,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                     ],
                   ),
                 ),
-                _sectionTitle('音源'),
+                _sectionTitle('音源插件'),
                 ValueListenableBuilder<List<PluginFile>>(
                   valueListenable: pluginList,
                   builder: (context, plugins, _) {
@@ -1396,8 +1471,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                                 for (var i = 0; i < plugins.length; i++) ...[
                                   if (i > 0)
                                     const Divider(
-                                        height: 18,
-                                        color: Color(0x0F000000)),
+                                        height: 18, color: Color(0x0F000000)),
                                   Row(
                                     children: [
                                       Expanded(
@@ -1411,11 +1485,12 @@ class _SettingsPageState extends State<_SettingsPage> {
                                                     color:
                                                         Color(0xFF11151B))),
                                             const SizedBox(height: 2),
-                                            Text(plugins[i].sizeText,
-                                                style: const TextStyle(
-                                                    fontSize: 11.5,
-                                                    color:
-                                                        Color(0xFF9AA0A8))),
+                                            Text(
+                                              _describe(plugins[i].id),
+                                              style: const TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: Color(0xFF9AA0A8)),
+                                            ),
                                           ],
                                         ),
                                       ),
@@ -1505,6 +1580,17 @@ class _SettingsPageState extends State<_SettingsPage> {
         ],
       ),
     );
+  }
+
+  /// 显示这个插件贡献了哪些音源
+  String _describe(String pluginId) {
+    final refs = sourceList.value.where((r) => r.pluginId == pluginId).toList();
+    if (refs.isEmpty) return '未识别到可用音源';
+    if (refs.first.kind == 'error') return refs.first.error ?? '加载失败';
+    if (refs.first.isLx) {
+      return '洛雪源 · 提供 ${refs.map((e) => e.label).join('、')}';
+    }
+    return 'MusicFree 插件';
   }
 }
 

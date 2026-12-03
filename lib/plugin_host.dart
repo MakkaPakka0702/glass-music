@@ -11,7 +11,36 @@ class PluginException implements Exception {
   String toString() => message;
 }
 
-/// WebView 里的 JS 运行时 + 网络转发（网络请求由 Dart 发出，绕开 CORS）
+/// 一个可搜索/可解析的"音源"
+class SourceRef {
+  SourceRef({
+    required this.pluginId,
+    required this.kind,
+    required this.platform,
+    required this.label,
+    required this.qualities,
+    this.error,
+  });
+
+  final String pluginId;
+  final String kind; // 'lx' | 'musicfree' | 'error'
+  final String platform; // lx: tx/wy/kw
+  final String label;
+  final List<String> qualities;
+  final String? error;
+
+  bool get isLx => kind == 'lx';
+
+  @override
+  bool operator ==(Object other) =>
+      other is SourceRef &&
+      other.pluginId == pluginId &&
+      other.platform == platform;
+
+  @override
+  int get hashCode => Object.hash(pluginId, platform);
+}
+
 class PluginHost {
   PluginHost._();
   static final PluginHost instance = PluginHost._();
@@ -19,11 +48,14 @@ class PluginHost {
   final Dio _dio = Dio();
   final Map<String, Completer<Object?>> _pending = {};
   final Set<String> _loaded = {};
+  final Map<String, Map<String, dynamic>> _meta = {};
   final Completer<void> _ready = Completer<void>();
   InAppWebViewController? _web;
   int _seq = 0;
 
   Set<String> get loaded => _loaded;
+
+  Map<String, dynamic>? metaOf(String id) => _meta[id];
 
   void attach(InAppWebViewController controller) {
     _web = controller;
@@ -32,6 +64,12 @@ class PluginHost {
 
   void markReady() {
     if (!_ready.isCompleted) _ready.complete();
+  }
+
+  /// 插件文件被删除时清掉缓存，避免旧代码继续生效
+  void forget(String id) {
+    _loaded.remove(id);
+    _meta.remove(id);
   }
 
   Future<void> _ensureReady() async {
@@ -55,10 +93,14 @@ class PluginHost {
     final map = raw.cast<String, dynamic>();
     if (map['ok'] != true) throw PluginException('${map['error']}');
 
+    final value = (map['value'] as Map).cast<String, dynamic>();
     _loaded.add(id);
-    return (map['value'] as Map).cast<String, dynamic>();
+    _meta[id] = value;
+    return value;
   }
 
+  /// lx:    invoke(id, 'musicUrl', [平台, {musicInfo, type}])
+  /// mf:    invoke(id, 'search'|'getMediaSource', [...])
   Future<dynamic> invoke(String id, String method, List<dynamic> args) async {
     if (!_loaded.contains(id)) throw PluginException('插件未加载：$id');
     await _ensureReady();
@@ -85,6 +127,21 @@ class PluginHost {
     );
   }
 
+  /// 洛雪源解析直链
+  Future<String> resolveLx({
+    required String pluginId,
+    required String platform,
+    required String quality,
+    required Map<String, dynamic> musicInfo,
+  }) async {
+    final res = await invoke(pluginId, 'musicUrl', [
+      platform,
+      {'musicInfo': musicInfo, 'type': quality},
+    ]);
+    if (res is String && res.isNotEmpty) return res;
+    throw PluginException('音源没有返回下载地址（可能该歌曲所有后端都失效）');
+  }
+
   Future<Object?> _onJsMessage(List<dynamic> args) async {
     if (args.isEmpty) return null;
     final raw = args.first;
@@ -109,7 +166,6 @@ class PluginHost {
     return null;
   }
 
-  /// 真正的网络请求在 Dart 侧发出
   Future<Map<String, dynamic>> _http(Map<String, dynamic> p) async {
     final url = '${p['url'] ?? ''}';
     try {

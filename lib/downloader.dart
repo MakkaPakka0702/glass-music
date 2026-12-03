@@ -20,13 +20,13 @@ extension DlStatusText on DlStatus {
 class DownloadTask {
   DownloadTask({
     required this.id,
-    required this.pluginId,
+    required this.source,
     required this.item,
     required this.quality,
   });
 
   final String id;
-  final String pluginId;
+  final SourceRef source;
   final Map<String, dynamic> item;
   final String quality;
 
@@ -51,10 +51,10 @@ class DownloadManager {
   bool _busy = false;
   int _seq = 0;
 
-  void add(String pluginId, Map<String, dynamic> item, String quality) {
+  void add(SourceRef source, Map<String, dynamic> item, String quality) {
     final t = DownloadTask(
       id: 'd${_seq++}',
-      pluginId: pluginId,
+      source: source,
       item: item,
       quality: quality,
     );
@@ -74,8 +74,7 @@ class DownloadManager {
   }
 
   void clearDone() {
-    tasks.value =
-        tasks.value.where((t) => t.status != DlStatus.done).toList();
+    tasks.value = tasks.value.where((t) => t.status != DlStatus.done).toList();
   }
 
   void _notify() => tasks.value = [...tasks.value];
@@ -93,6 +92,40 @@ class DownloadManager {
     }
   }
 
+  /// 从音源拿直链：洛雪源走 musicUrl，MusicFree 走 getMediaSource
+  Future<Map<String, dynamic>> _resolveUrl(DownloadTask t) async {
+    final host = PluginHost.instance;
+    dynamic src;
+
+    if (t.source.isLx) {
+      final url = await host.resolveLx(
+        pluginId: t.source.pluginId,
+        platform: t.source.platform,
+        quality: t.quality,
+        musicInfo: t.item,
+      );
+      return {'url': url, 'headers': const <String, dynamic>{}};
+    }
+
+    src = await host.invoke(
+      t.source.pluginId,
+      'getMediaSource',
+      [t.item, t.quality],
+    );
+
+    if (src is String && src.isNotEmpty) {
+      return {'url': src, 'headers': const <String, dynamic>{}};
+    }
+    if (src is Map) {
+      final url = '${src['url'] ?? ''}';
+      final headers = <String, dynamic>{};
+      final h = src['headers'];
+      if (h is Map) h.forEach((k, v) => headers['$k'] = '$v');
+      if (url.isNotEmpty) return {'url': url, 'headers': headers};
+    }
+    throw Exception('插件没有返回下载地址（该音源可能只支持在线播放）');
+  }
+
   Future<void> _run(DownloadTask t) async {
     t.status = DlStatus.running;
     t.progress = 0;
@@ -104,26 +137,15 @@ class DownloadManager {
     t.cancel = token;
 
     try {
-      final src = await PluginHost.instance
-          .invoke(t.pluginId, 'getMediaSource', [t.item, t.quality]);
+      final resolved = await _resolveUrl(t);
+      final url = '${resolved['url']}';
 
-      String? url;
       final headers = <String, dynamic>{
         'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
             '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36',
       };
-
-      if (src is String && src.isNotEmpty) {
-        url = src;
-      } else if (src is Map) {
-        url = '${src['url'] ?? ''}';
-        final h = src['headers'];
-        if (h is Map) h.forEach((k, v) => headers['$k'] = '$v');
-      }
-
-      if (url == null || url.isEmpty) {
-        throw Exception('插件没有返回下载地址（该音源可能只支持在线播放）');
-      }
+      final extra = resolved['headers'];
+      if (extra is Map) extra.forEach((k, v) => headers['$k'] = '$v');
 
       final res = await dio.get<ResponseBody>(
         url,
@@ -195,8 +217,7 @@ class DownloadManager {
 
   static String _friendly(Object e) {
     final s = '$e';
-    if (s.contains('PathAccessException') ||
-        s.contains('Permission denied')) {
+    if (s.contains('PathAccessException') || s.contains('Permission denied')) {
       return '没有写入权限，请到「设置」页授予「所有文件访问权限」';
     }
     if (s.contains('ENOENT')) return '目录不存在，检查下载路径';
@@ -205,12 +226,8 @@ class DownloadManager {
 
   static String _extOf(String contentType, String url) {
     if (contentType.contains('flac')) return 'flac';
-    if (contentType.contains('mpeg') || contentType.contains('mp3')) {
-      return 'mp3';
-    }
-    if (contentType.contains('mp4') || contentType.contains('m4a')) {
-      return 'm4a';
-    }
+    if (contentType.contains('mpeg') || contentType.contains('mp3')) return 'mp3';
+    if (contentType.contains('mp4') || contentType.contains('m4a')) return 'm4a';
     if (contentType.contains('aac')) return 'aac';
     if (contentType.contains('ogg')) return 'ogg';
     if (contentType.contains('wav')) return 'wav';
