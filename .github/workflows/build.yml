@@ -33,6 +33,11 @@ jobs:
           path: ~/.android/debug.keystore
           key: debug-keystore-v1
 
+      - name: 确保 SDK 36 已安装
+        run: |
+          yes 2>/dev/null | sdkmanager --install "platforms;android-36" >/dev/null 2>&1 || true
+          echo "done"
+
       - name: 在服务器上生成 android 工程
         run: |
           flutter create --platforms=android --project-name glass_music /tmp/scaffold
@@ -58,18 +63,43 @@ jobs:
       - name: 拉依赖
         run: flutter pub get
 
-      # ★★★ 新增：修 AGP 8.5+ 对 proguard-android.txt 的限制 ★★★
-      - name: 兼容新版 Gradle（修补第三方插件的 proguard 引用）
+      # ★★★ 关键步骤：统一 compileSdk + 修 proguard ★★★
+      - name: 兼容修补（compileSdk 36 / proguard）
         run: |
-          echo "=== 修补前命中 ==="
-          grep -rl "proguard-android.txt" ~/.pub-cache/hosted/pub.dev/ 2>/dev/null || echo "无"
+          set -e
+
+          echo "===== 1. proguard-android.txt -> proguard-android-optimize.txt ====="
           grep -rl "proguard-android.txt" ~/.pub-cache/hosted/pub.dev/ 2>/dev/null | while read -r f; do
-            echo "patch -> $f"
+            echo "patch proguard -> $f"
             sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g' "$f"
           done
-          echo "=== 修补后应为「无」 ==="
-          grep -rl "proguard-android.txt" ~/.pub-cache/hosted/pub.dev/ 2>/dev/null || echo "无"
-          sed -n '40,48p' ~/.pub-cache/hosted/pub.dev/flutter_inappwebview_android-*/android/build.gradle 2>/dev/null || true
+
+          echo "===== 2. app 模块 compileSdk 提到 36 ====="
+          for f in android/app/build.gradle.kts android/app/build.gradle; do
+            [ -f "$f" ] || continue
+            sed -i -E 's/compileSdk *= *flutter\.compileSdkVersion/compileSdk = 36/' "$f"
+            sed -i -E 's/compileSdkVersion *=? *flutter\.compileSdkVersion/compileSdkVersion 36/' "$f"
+            sed -i -E 's/compileSdk *= *[0-9]+/compileSdk = 36/' "$f"
+            sed -i -E 's/compileSdkVersion +[0-9]+/compileSdkVersion 36/' "$f"
+            echo "--- $f ---"
+            grep -n "compileSdk" "$f" || true
+          done
+
+          echo "===== 3. 所有插件模块 compileSdk 提到 36 ====="
+          find ~/.pub-cache/hosted/pub.dev \( -path "*/android/build.gradle" -o -path "*/android/build.gradle.kts" \) | while read -r f; do
+            if grep -qE "compileSdk" "$f"; then
+              sed -i -E 's/compileSdkVersion +[0-9]+/compileSdkVersion 36/g' "$f"
+              sed -i -E 's/compileSdk *= *[0-9]+/compileSdk = 36/g' "$f"
+              echo "patch compileSdk -> $f"
+            fi
+          done
+
+          echo "===== 4. 抑制 AGP 的 compileSdk 未测试警告 ====="
+          echo "android.suppressUnsupportedCompileSdk=36" >> android/gradle.properties
+          cat android/gradle.properties
+
+          echo "===== 5. 复查：下面应为「无」 ====="
+          grep -rn "compileSdkVersion 3[0-5]\b" ~/.pub-cache/hosted/pub.dev/*/android/build.gradle 2>/dev/null || echo "无"
 
       - name: 编译 release APK
         run: flutter build apk --release
