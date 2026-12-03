@@ -1,6 +1,23 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+
+import 'plugin_host.dart';
+import 'plugin_store.dart';
+
+final ValueNotifier<List<PluginFile>> pluginList =
+    ValueNotifier<List<PluginFile>>(const <PluginFile>[]);
+final ValueNotifier<String?> selectedPluginId = ValueNotifier<String?>(null);
+
+Future<void> refreshPlugins() async {
+  final list = await PluginStore.list();
+  pluginList.value = list;
+  final cur = selectedPluginId.value;
+  if (cur == null || !list.any((p) => p.id == cur)) {
+    selectedPluginId.value = list.isEmpty ? null : list.first.id;
+  }
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -53,6 +70,17 @@ class _HomePageState extends State<HomePage> {
   int _index = 0;
 
   @override
+  void initState() {
+    super.initState();
+    _bootstrap();
+  }
+
+  Future<void> _bootstrap() async {
+    await PluginStore.seedDemoIfEmpty();
+    await refreshPlugins();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return GlassScaffold(
       background: const _LightBackground(),
@@ -67,15 +95,46 @@ class _HomePageState extends State<HomePage> {
           GlassTab(icon: Icon(CupertinoIcons.settings), label: '设置'),
         ],
       ),
-      body: IndexedStack(
-        index: _index,
-        children: const [
-          _SearchPage(),
-          _PlaceholderPage(title: '下载', icon: CupertinoIcons.arrow_down_circle),
-          _PlaceholderPage(title: '文件', icon: CupertinoIcons.folder),
-          _PlaceholderPage(title: '设置', icon: CupertinoIcons.settings),
+      body: Stack(
+        children: [
+          IndexedStack(
+            index: _index,
+            children: [
+              _SearchPage(onOpenPlugins: () => setState(() => _index = 3)),
+              const _PlaceholderPage(
+                  title: '下载', icon: CupertinoIcons.arrow_down_circle),
+              const _PlaceholderPage(title: '文件', icon: CupertinoIcons.folder),
+              const _PluginsPage(),
+            ],
+          ),
+          // 隐藏的 JS 运行时，1x1 放在屏幕外，不占视觉空间
+          const Positioned(
+            left: -8,
+            top: -8,
+            width: 1,
+            height: 1,
+            child: _HostWebView(),
+          ),
         ],
       ),
+    );
+  }
+}
+
+class _HostWebView extends StatelessWidget {
+  const _HostWebView();
+
+  @override
+  Widget build(BuildContext context) {
+    return InAppWebView(
+      initialFile: 'assets/plugin_host.html',
+      initialSettings: InAppWebViewSettings(
+        javaScriptEnabled: true,
+        transparentBackground: true,
+        mediaPlaybackRequiresUserGesture: false,
+      ),
+      onWebViewCreated: (controller) => PluginHost.instance.attach(controller),
+      onLoadStop: (controller, url) => PluginHost.instance.markReady(),
     );
   }
 }
@@ -85,7 +144,9 @@ class _HomePageState extends State<HomePage> {
 // ---------------------------------------------------------------------------
 
 class _SearchPage extends StatefulWidget {
-  const _SearchPage();
+  const _SearchPage({required this.onOpenPlugins});
+
+  final VoidCallback onOpenPlugins;
 
   @override
   State<_SearchPage> createState() => _SearchPageState();
@@ -94,7 +155,12 @@ class _SearchPage extends StatefulWidget {
 class _SearchPageState extends State<_SearchPage> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
+
   bool _hasText = false;
+  bool _loading = false;
+  bool _searched = false;
+  String? _error;
+  List<Map<String, dynamic>> _results = [];
 
   @override
   void initState() {
@@ -103,24 +169,214 @@ class _SearchPageState extends State<_SearchPage> {
       final has = _controller.text.trim().isNotEmpty;
       if (has != _hasText) setState(() => _hasText = has);
     });
+    pluginList.addListener(_onPluginsChanged);
+    selectedPluginId.addListener(_onPluginsChanged);
+  }
+
+  void _onPluginsChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    pluginList.removeListener(_onPluginsChanged);
+    selectedPluginId.removeListener(_onPluginsChanged);
     _controller.dispose();
     _focus.dispose();
     super.dispose();
   }
 
+  Future<void> _runSearch() async {
+    FocusScope.of(context).unfocus();
+    final q = _controller.text.trim();
+    if (q.isEmpty) return;
+
+    final plugins = pluginList.value;
+    if (plugins.isEmpty) {
+      setState(() {
+        _error = '还没有音源插件，去「设置」页导入一个 .js 文件';
+        _searched = true;
+      });
+      return;
+    }
+
+    final target = plugins.firstWhere(
+      (p) => p.id == selectedPluginId.value,
+      orElse: () => plugins.first,
+    );
+
+    setState(() {
+      _loading = true;
+      _error = null;
+      _results = [];
+      _searched = true;
+    });
+
+    try {
+      final host = PluginHost.instance;
+      if (!host.loaded.contains(target.id)) {
+        final code = await target.file.readAsString();
+        await host.load(target.id, code);
+      }
+
+      final res = await host.invoke(target.id, 'search', [q, 1, 'music']);
+      final rawList = res is Map ? res['data'] : res;
+
+      final items = <Map<String, dynamic>>[];
+      if (rawList is List) {
+        for (final e in rawList) {
+          if (e is Map) items.add(e.cast<String, dynamic>());
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _results = items;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  Widget _sourceChips() {
+    final plugins = pluginList.value;
+
+    if (plugins.isEmpty) {
+      return GestureDetector(
+        onTap: widget.onOpenPlugins,
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFF3E0),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: const Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(CupertinoIcons.add, size: 14, color: Color(0xFFB26A00)),
+              SizedBox(width: 6),
+              Text('还没有音源，点这里导入 .js 插件',
+                  style: TextStyle(fontSize: 12, color: Color(0xFFB26A00))),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return SizedBox(
+      height: 34,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: plugins.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (_, i) {
+          final p = plugins[i];
+          final on = p.id == selectedPluginId.value;
+          return GestureDetector(
+            onTap: () => selectedPluginId.value = p.id,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: on ? const Color(0xFF2F6BFF) : Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: on ? const Color(0xFF2F6BFF) : const Color(0x14000000),
+                ),
+              ),
+              child: Text(
+                p.id,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: on ? FontWeight.w600 : FontWeight.w500,
+                  color: on ? Colors.white : const Color(0xFF5B6472),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _body() {
+    if (_loading) {
+      return const Center(
+        child: SizedBox(
+          width: 22,
+          height: 22,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+    }
+
+    if (_error != null) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFF1F0),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0x22FF3B30)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('出错了',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFC0392B))),
+              const SizedBox(height: 6),
+              SelectableText(
+                _error!,
+                style: const TextStyle(fontSize: 12, height: 1.5, color: Color(0xFF8B4B45)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (!_searched) return const _EmptyHint();
+
+    if (_results.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.only(bottom: 100),
+          child: Text('没有搜到结果',
+              style: TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
+      itemCount: _results.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (_, i) => _ResultRow(item: _results[i]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    // 关键修正：自己取状态栏高度，避免内容钻到状态栏底下
     final topInset = MediaQuery.paddingOf(context).top;
 
     return Column(
       children: [
         Padding(
-          padding: EdgeInsets.fromLTRB(16, topInset + 12, 16, 12),
+          padding: EdgeInsets.fromLTRB(16, topInset + 12, 16, 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -140,43 +396,41 @@ class _SearchPageState extends State<_SearchPage> {
                 controller: _controller,
                 focusNode: _focus,
                 showClear: _hasText,
+                onSubmit: _runSearch,
                 onClear: () {
                   _controller.clear();
+                  setState(() {
+                    _results = [];
+                    _error = null;
+                    _searched = false;
+                  });
                   _focus.requestFocus();
                 },
               ),
+              const SizedBox(height: 10),
+              _sourceChips(),
             ],
           ),
         ),
-        Expanded(
-          child: _hasText
-              ? ListView.separated(
-                  keyboardDismissBehavior:
-                      ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
-                  itemCount: 24,
-                  separatorBuilder: (_, __) => const SizedBox(height: 8),
-                  itemBuilder: (_, i) => _SongRow(index: i),
-                )
-              : const _EmptyHint(),
-        ),
+        Expanded(child: _body()),
       ],
     );
   }
 }
 
-/// 搜索输入框：白底 + 极淡描边 + 柔和投影
 class _SearchField extends StatelessWidget {
   const _SearchField({
     required this.controller,
     required this.focusNode,
     required this.showClear,
+    required this.onSubmit,
     required this.onClear,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
   final bool showClear;
+  final VoidCallback onSubmit;
   final VoidCallback onClear;
 
   @override
@@ -205,6 +459,7 @@ class _SearchField extends StatelessWidget {
               controller: controller,
               focusNode: focusNode,
               textInputAction: TextInputAction.search,
+              onSubmitted: (_) => onSubmit(),
               style: const TextStyle(fontSize: 15, color: Color(0xFF11151B)),
               cursorHeight: 18,
               decoration: const InputDecoration(
@@ -221,16 +476,29 @@ class _SearchField extends StatelessWidget {
               onTap: onClear,
               behavior: HitTestBehavior.opaque,
               child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 12),
-                child: Icon(
-                  CupertinoIcons.clear_circled_solid,
-                  size: 17,
-                  color: Color(0xFFC2C7CF),
-                ),
+                padding: EdgeInsets.symmetric(horizontal: 8),
+                child: Icon(CupertinoIcons.clear_circled_solid,
+                    size: 17, color: Color(0xFFC2C7CF)),
               ),
-            )
-          else
-            const SizedBox(width: 12),
+            ),
+          GestureDetector(
+            onTap: onSubmit,
+            behavior: HitTestBehavior.opaque,
+            child: Container(
+              margin: const EdgeInsets.all(6),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: const Color(0xFF2F6BFF),
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: const Text('搜索',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white)),
+            ),
+          ),
         ],
       ),
     );
@@ -256,23 +524,17 @@ class _EmptyHint extends StatelessWidget {
                 color: Colors.white,
                 boxShadow: [
                   BoxShadow(
-                    color: Color(0x0A000000),
-                    blurRadius: 24,
-                    offset: Offset(0, 8),
-                  ),
+                      color: Color(0x0A000000),
+                      blurRadius: 24,
+                      offset: Offset(0, 8)),
                 ],
               ),
-              child: const Icon(
-                CupertinoIcons.music_note_list,
-                size: 26,
-                color: Color(0xFFB4BAC3),
-              ),
+              child: const Icon(CupertinoIcons.music_note_list,
+                  size: 26, color: Color(0xFFB4BAC3)),
             ),
             const SizedBox(height: 16),
-            const Text(
-              '输入关键词开始搜索',
-              style: TextStyle(fontSize: 13, color: Color(0xFF9AA0A8)),
-            ),
+            const Text('输入关键词开始搜索',
+                style: TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
           ],
         ),
       ),
@@ -280,17 +542,33 @@ class _EmptyHint extends StatelessWidget {
   }
 }
 
-/// 结果行：白卡片，标题深色，音质灰色
-class _SongRow extends StatelessWidget {
-  const _SongRow({required this.index});
+class _ResultRow extends StatelessWidget {
+  const _ResultRow({required this.item});
 
-  final int index;
+  final Map<String, dynamic> item;
 
   @override
   Widget build(BuildContext context) {
+    final title = '${item['title'] ?? item['name'] ?? '未知歌曲'}';
+    final artist = '${item['artist'] ?? item['singer'] ?? ''}';
+    final album = '${item['album'] ?? item['albumName'] ?? ''}';
+
+    final qualities = <String>[];
+    final raw = item['qualities'];
+    if (raw is List) {
+      for (final q in raw) {
+        if (q is Map && q['type'] != null) {
+          qualities.add('${q['type']}');
+        } else if (q is String) {
+          qualities.add(q);
+        }
+      }
+    }
+
+    final sub = [artist, album].where((s) => s.isNotEmpty).join(' · ');
+
     return Container(
-      height: 60,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(14),
@@ -300,46 +578,57 @@ class _SongRow extends StatelessWidget {
         children: [
           Expanded(
             child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '示例歌曲 ${index + 1}',
-                  maxLines: 1,
+                  title,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 15,
+                    fontSize: 14.5,
                     fontWeight: FontWeight.w500,
                     color: Color(0xFF11151B),
                   ),
                 ),
-                const SizedBox(height: 3),
-                const Text(
-                  '示例歌手 · 示例专辑',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
-                ),
+                if (sub.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
+                  ),
+                ],
               ],
             ),
           ),
-          const SizedBox(width: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF2F4F8),
-              borderRadius: BorderRadius.circular(6),
+          if (qualities.isNotEmpty) ...[
+            const SizedBox(width: 10),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: qualities
+                  .take(3)
+                  .map((q) => Container(
+                        margin: const EdgeInsets.only(bottom: 3),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF2F4F8),
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          q.toUpperCase(),
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.3,
+                            color: Color(0xFF6E7580),
+                          ),
+                        ),
+                      ))
+                  .toList(),
             ),
-            child: Text(
-              index.isEven ? 'FLAC' : '320K',
-              style: const TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.3,
-                color: Color(0xFF6E7580),
-              ),
-            ),
-          ),
+          ],
         ],
       ),
     );
@@ -347,8 +636,162 @@ class _SongRow extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// 其它 tab 的占位页
+// 插件管理页
 // ---------------------------------------------------------------------------
+
+class _PluginsPage extends StatefulWidget {
+  const _PluginsPage();
+
+  @override
+  State<_PluginsPage> createState() => _PluginsPageState();
+}
+
+class _PluginsPageState extends State<_PluginsPage> {
+  bool _busy = false;
+  String? _tip;
+
+  Future<void> _import() async {
+    setState(() => _busy = true);
+    try {
+      final name = await PluginStore.import();
+      await refreshPlugins();
+      if (mounted) {
+        setState(() => _tip = name == null ? '没有选择文件' : '已导入 $name');
+      }
+    } catch (e) {
+      if (mounted) setState(() => _tip = '导入失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _delete(PluginFile p) async {
+    await PluginStore.delete(p);
+    await refreshPlugins();
+    if (mounted) setState(() => _tip = '已删除 ${p.id}');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final topInset = MediaQuery.paddingOf(context).top;
+
+    return ValueListenableBuilder<List<PluginFile>>(
+      valueListenable: pluginList,
+      builder: (context, plugins, _) {
+        return Padding(
+          padding: EdgeInsets.fromLTRB(16, topInset + 12, 16, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(left: 4, bottom: 4),
+                child: Text(
+                  '音源插件',
+                  style: TextStyle(
+                    fontSize: 30,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.6,
+                    color: Color(0xFF0E1116),
+                  ),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.only(left: 4, bottom: 14),
+                child: Text(
+                  '支持 MusicFree 格式的 .js 插件',
+                  style: TextStyle(fontSize: 12.5, color: Color(0xFF9AA0A8)),
+                ),
+              ),
+              Expanded(
+                child: plugins.isEmpty
+                    ? const Center(
+                        child: Text('还没有插件',
+                            style: TextStyle(
+                                fontSize: 13, color: Color(0xFF9AA0A8))),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.only(bottom: 120),
+                        itemCount: plugins.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (_, i) {
+                          final p = plugins[i];
+                          return Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 16, vertical: 12),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(14),
+                              border:
+                                  Border.all(color: const Color(0x0F000000)),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(p.id,
+                                          style: const TextStyle(
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w500,
+                                              color: Color(0xFF11151B))),
+                                      const SizedBox(height: 3),
+                                      Text(p.sizeText,
+                                          style: const TextStyle(
+                                              fontSize: 12,
+                                              color: Color(0xFF9AA0A8))),
+                                    ],
+                                  ),
+                                ),
+                                GestureDetector(
+                                  onTap: () => _delete(p),
+                                  behavior: HitTestBehavior.opaque,
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(6),
+                                    child: Icon(CupertinoIcons.trash,
+                                        size: 18, color: Color(0xFFC0392B)),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              if (_tip != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(_tip!,
+                      style: const TextStyle(
+                          fontSize: 12, color: Color(0xFF6E7580))),
+                ),
+              GestureDetector(
+                onTap: _busy ? null : _import,
+                child: Container(
+                  height: 50,
+                  margin: const EdgeInsets.only(bottom: 110),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2F6BFF),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    _busy ? '处理中…' : '导入 .js 插件文件',
+                    style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
 
 class _PlaceholderPage extends StatelessWidget {
   const _PlaceholderPage({required this.title, required this.icon});
@@ -384,10 +827,9 @@ class _PlaceholderPage extends StatelessWidget {
                 children: [
                   Icon(icon, size: 34, color: const Color(0xFFC8CDD5)),
                   const SizedBox(height: 12),
-                  const Text(
-                    '还没有内容',
-                    style: TextStyle(fontSize: 13, color: Color(0xFF9AA0A8)),
-                  ),
+                  const Text('还没有内容',
+                      style:
+                          TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
                 ],
               ),
             ),
@@ -400,7 +842,7 @@ class _PlaceholderPage extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// 浅色背景：近白底 + 极淡色晕（纯白会让玻璃完全看不见）
+// 背景
 // ---------------------------------------------------------------------------
 
 class _LightBackground extends StatelessWidget {
@@ -418,9 +860,21 @@ class _LightBackground extends StatelessWidget {
       ),
       child: const Stack(
         children: [
-          _SoftGlow(color: Color(0xFF6D8FFF), at: Alignment(-0.9, -0.85), size: 420, alpha: 0.10),
-          _SoftGlow(color: Color(0xFF4DD0E1), at: Alignment(1.05, -0.25), size: 360, alpha: 0.09),
-          _SoftGlow(color: Color(0xFFA78BFA), at: Alignment(-0.4, 0.95), size: 400, alpha: 0.08),
+          _SoftGlow(
+              color: Color(0xFF6D8FFF),
+              at: Alignment(-0.9, -0.85),
+              size: 420,
+              alpha: 0.10),
+          _SoftGlow(
+              color: Color(0xFF4DD0E1),
+              at: Alignment(1.05, -0.25),
+              size: 360,
+              alpha: 0.09),
+          _SoftGlow(
+              color: Color(0xFFA78BFA),
+              at: Alignment(-0.4, 0.95),
+              size: 400,
+              alpha: 0.08),
         ],
       ),
     );
