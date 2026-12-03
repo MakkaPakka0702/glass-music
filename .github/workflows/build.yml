@@ -24,19 +24,36 @@ jobs:
           channel: stable
           cache: true
 
-      - name: 打印 Flutter 版本（出问题先看这一步）
+      - name: 打印 Flutter 版本
         run: flutter --version
+
+      - name: 缓存签名密钥（保证每次签名一致，不用卸载重装）
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
 
       - name: 在服务器上生成 android 工程
         run: |
           flutter create --platforms=android --project-name glass_music /tmp/scaffold
           cp -r /tmp/scaffold/android .
 
-      # 只在出现花屏 / 闪退时，才把下面 3 行的注释去掉
-      # - name: 关闭 Impeller
-      #   run: |
-      #     sed -i '/<application/ a\        <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />' \
-      #       android/app/src/main/AndroidManifest.xml
+      - name: 给 release 清单补 INTERNET 权限
+        run: |
+          python3 - <<'PY'
+          import io
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = io.open(p, encoding='utf-8').read()
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace(
+                  '<application',
+                  '<uses-permission android:name="android.permission.INTERNET"/>\n    <application',
+                  1)
+              io.open(p, 'w', encoding='utf-8').write(s)
+              print('已添加 INTERNET 权限')
+          else:
+              print('INTERNET 权限已存在')
+          PY
 
       - name: 拉依赖
         run: flutter pub get
