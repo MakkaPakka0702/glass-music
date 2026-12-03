@@ -92,22 +92,46 @@ class DownloadManager {
     }
   }
 
-  /// 从音源拿直链：洛雪源走 musicUrl，MusicFree 走 getMediaSource
+  /// 取直链：先问插件，网易云失败时走官方免费直链兜底
   Future<Map<String, dynamic>> _resolveUrl(DownloadTask t) async {
     final host = PluginHost.instance;
-    dynamic src;
 
     if (t.source.isLx) {
-      final url = await host.resolveLx(
-        pluginId: t.source.pluginId,
-        platform: t.source.platform,
-        quality: t.quality,
-        musicInfo: t.item,
-      );
-      return {'url': url, 'headers': const <String, dynamic>{}};
+      String? url;
+      String? pluginError;
+
+      try {
+        url = await host.resolveLx(
+          pluginId: t.source.pluginId,
+          platform: t.source.platform,
+          quality: t.quality,
+          musicInfo: t.item,
+        );
+      } catch (e) {
+        pluginError = '$e';
+      }
+
+      if (url != null && url.isNotEmpty) {
+        return {'url': url, 'headers': const <String, dynamic>{}};
+      }
+
+      // 网易云官方兜底：不需要任何第三方后端
+      if (t.source.platform == 'wy') {
+        final id = '${t.item['id'] ?? t.item['songmid'] ?? ''}';
+        if (id.isNotEmpty) {
+          return {
+            'url': 'https://music.163.com/song/media/outer/url?id=$id.mp3',
+            'headers': const {'Referer': 'https://music.163.com/'},
+            'fallback': true,
+          };
+        }
+      }
+
+      throw Exception(pluginError ?? '音源没有返回下载地址');
     }
 
-    src = await host.invoke(
+    // MusicFree 格式
+    final src = await host.invoke(
       t.source.pluginId,
       'getMediaSource',
       [t.item, t.quality],
@@ -136,9 +160,13 @@ class DownloadManager {
     final token = CancelToken();
     t.cancel = token;
 
+    File? tmpFile;
+    File? finalFile;
+
     try {
       final resolved = await _resolveUrl(t);
       final url = '${resolved['url']}';
+      final isFallback = resolved['fallback'] == true;
 
       final headers = <String, dynamic>{
         'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
@@ -163,6 +191,10 @@ class DownloadManager {
       if (code >= 400) throw Exception('服务器返回 HTTP $code');
 
       final ct = (res.headers.value('content-type') ?? '').toLowerCase();
+      if (ct.contains('text/html')) {
+        throw Exception('服务器返回的是网页而不是音频（该歌曲可能需 VIP，或直链已失效）');
+      }
+
       final total =
           int.tryParse(res.headers.value('content-length') ?? '') ?? -1;
       final ext = _extOf(ct, url);
@@ -177,8 +209,10 @@ class DownloadManager {
       while (await file.exists()) {
         file = File('${dir.path}/$base (${i++}).$ext');
       }
+      finalFile = file;
 
       final tmp = File('${file.path}.part');
+      tmpFile = tmp;
       final sink = tmp.openWrite();
       var got = 0;
 
@@ -194,6 +228,15 @@ class DownloadManager {
         await sink.close();
       }
 
+      // 官方兜底拿到的可能是极小的占位文件（VIP 歌曲）
+      if (isFallback && got < 100 * 1024) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+        throw Exception('该歌曲需要 VIP，网易云免费直链不可用')
+          ;
+      }
+
       await tmp.rename(file.path);
 
       t.filePath = file.path;
@@ -201,18 +244,26 @@ class DownloadManager {
       t.status = DlStatus.done;
       _notify();
     } on DioException catch (e) {
+      await _cleanup(tmpFile);
       t.status = DlStatus.failed;
       t.error = e.type == DioExceptionType.cancel
           ? '已取消'
           : (e.message ?? '$e');
       _notify();
     } catch (e) {
+      await _cleanup(tmpFile);
       t.status = DlStatus.failed;
       t.error = _friendly(e);
       _notify();
     } finally {
       t.cancel = null;
     }
+  }
+
+  static Future<void> _cleanup(File? f) async {
+    try {
+      if (f != null && await f.exists()) await f.delete();
+    } catch (_) {}
   }
 
   static String _friendly(Object e) {
