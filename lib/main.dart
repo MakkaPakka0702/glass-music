@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'downloader.dart';
@@ -58,7 +59,7 @@ List<SourceRef> visibleSources() {
     return t == null || t.state != TestState.fail;
   }).toList();
 
-  // 如果全被判为不可用，仍然显示全部，避免搜索页变空白
+  // 全被判为不可用时仍显示全部，避免搜索页变空白
   return visible.isEmpty ? all : visible;
 }
 
@@ -214,7 +215,6 @@ Future<void> testAllSources() async {
 // 载入音源
 // ---------------------------------------------------------------------------
 
-/// 读取插件清单 → 载入每个插件 → 展开成可选的音源列表
 Future<void> refreshSources() async {
   final files = await PluginStore.list();
   pluginList.value = files;
@@ -269,7 +269,7 @@ Future<void> refreshSources() async {
     }
   }
 
-  // 同一平台出现多次时，名字后面加插件简称，避免混淆
+  // 同一平台出现多次时，名字后面加插件简称
   final counts = <String, int>{};
   for (final r in raw) {
     final p = '${r['platform']}';
@@ -305,7 +305,6 @@ Future<void> refreshSources() async {
 
   sourceList.value = refs;
 
-  // 清理已不存在音源的检测结果
   final keys = refs.map(sourceKey).toSet();
   final kept = <String, SourceTest>{};
   sourceTests.value.forEach((k, v) {
@@ -1234,7 +1233,7 @@ class _TaskRow extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// 文件页（含真假无损检测 + 删除）
+// 文件页
 // ---------------------------------------------------------------------------
 
 class _FilesPage extends StatefulWidget {
@@ -1573,6 +1572,347 @@ class _FilesPageState extends State<_FilesPage> {
 }
 
 // ---------------------------------------------------------------------------
+// 文件夹浏览器（自绘，遍历真实目录）
+// ---------------------------------------------------------------------------
+
+class _FolderPicker extends StatefulWidget {
+  const _FolderPicker({required this.initial});
+
+  final String initial;
+
+  @override
+  State<_FolderPicker> createState() => _FolderPickerState();
+}
+
+class _FolderPickerState extends State<_FolderPicker> {
+  String _path = '';
+  List<Directory> _dirs = [];
+  bool _busy = true;
+  String? _error;
+  final _newNameCtl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _boot();
+  }
+
+  @override
+  void dispose() {
+    _newNameCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _boot() async {
+    final candidates = <String>[
+      widget.initial,
+      '/storage/emulated/0/Music',
+      '/storage/emulated/0/Download',
+      '/storage/emulated/0',
+      '/sdcard',
+    ];
+
+    for (final c in candidates) {
+      if (c.trim().isEmpty) continue;
+      if (await Directory(c).exists()) {
+        await _open(c);
+        return;
+      }
+    }
+
+    // 都不存在时，退到 App 外部私有目录
+    try {
+      final ext = await getExternalStorageDirectory();
+      if (ext != null && await Directory(ext.path).exists()) {
+        await _open(ext.path);
+        return;
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = '无法访问存储，请先到设置页授予「所有文件访问权限」';
+    });
+  }
+
+  Future<void> _open(String p) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final dir = Directory(p);
+      if (!await dir.exists()) {
+        throw Exception('目录不存在：$p');
+      }
+
+      final out = <Directory>[];
+      await for (final e in dir.list(followLinks: false)) {
+        if (e is Directory) {
+          final name = e.path.split('/').last;
+          if (name.isEmpty || name.startsWith('.')) continue;
+          out.add(e);
+        }
+      }
+      out.sort(
+          (a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+
+      if (!mounted) return;
+      setState(() {
+        _path = p;
+        _dirs = out;
+        _busy = false;
+      });
+    } catch (e) {
+      final s = '$e';
+      if (!mounted) return;
+      setState(() {
+        _error = s.contains('Permission') || s.contains('Access')
+            ? '没有权限读取该目录，请先授予「所有文件访问权限」'
+            : s;
+        _busy = false;
+      });
+    }
+  }
+
+  String get _parent {
+    if (_path.isEmpty) return _path;
+    final trimmed = _path.endsWith('/') && _path.length > 1
+        ? _path.substring(0, _path.length - 1)
+        : _path;
+    final idx = trimmed.lastIndexOf('/');
+    if (idx <= 0) return '/';
+    return trimmed.substring(0, idx);
+  }
+
+  bool get _canGoUp => _path.isNotEmpty && _path != '/';
+
+  Future<void> _createFolder() async {
+    final name = _newNameCtl.text.trim();
+    if (name.isEmpty) return;
+    final safe = name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final target = '$_path/$safe';
+    try {
+      await Directory(target).create(recursive: true);
+      _newNameCtl.clear();
+      await _open(target);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '创建失败：$e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxH = MediaQuery.of(context).size.height * 0.78;
+
+    return SafeArea(
+      child: Container(
+        constraints: BoxConstraints(maxHeight: maxH),
+        decoration: const BoxDecoration(
+          color: Color(0xFFF7F8FC),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // 标题栏
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 8, 8),
+              child: Row(
+                children: [
+                  const Text('选择下载文件夹',
+                      style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF11151B))),
+                  const Spacer(),
+                  GestureDetector(
+                    onTap: () => Navigator.pop(context),
+                    behavior: HitTestBehavior.opaque,
+                    child: const Padding(
+                      padding: EdgeInsets.all(8),
+                      child: Icon(CupertinoIcons.xmark,
+                          size: 18, color: Color(0xFF9AA0A8)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // 当前路径
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.symmetric(horizontal: 16),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0x14000000)),
+              ),
+              child: Text(
+                _path.isEmpty ? '…' : _path,
+                maxLines: 2,
+                style: const TextStyle(
+                    fontSize: 11.5, height: 1.35, color: Color(0xFF5B6472)),
+              ),
+            ),
+
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                child: Text(_error!,
+                    style: const TextStyle(
+                        fontSize: 11.5, color: Color(0xFFC0392B))),
+              ),
+
+            // 目录列表
+            Expanded(
+              child: _busy
+                  ? const Center(
+                      child: SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  : ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                      children: [
+                        if (_canGoUp)
+                          _row(
+                            icon: CupertinoIcons.arrow_up_left,
+                            label: '上一级',
+                            onTap: () => _open(_parent),
+                          ),
+                        for (final d in _dirs)
+                          _row(
+                            icon: CupertinoIcons.folder,
+                            label: d.path.split('/').last,
+                            onTap: () => _open(d.path),
+                          ),
+                        if (_dirs.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 20),
+                            child: Center(
+                              child: Text('这里没有子文件夹',
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: Color(0xFF9AA0A8))),
+                            ),
+                          ),
+                      ],
+                    ),
+            ),
+
+            // 底部：新建 + 选择
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _newNameCtl,
+                          style: const TextStyle(fontSize: 12.5),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            hintText: '新建文件夹名称',
+                            hintStyle: const TextStyle(fontSize: 12),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 10),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: _createFolder,
+                        child: Container(
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF2F4F8),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Text('新建',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: Color(0xFF5B6472))),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  GestureDetector(
+                    onTap: _path.isEmpty
+                        ? null
+                        : () => Navigator.pop(context, _path),
+                    child: Container(
+                      height: 46,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2F6BFF),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text('使用这个文件夹',
+                          style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _row({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0x0F000000)),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: const Color(0xFF9AA0A8)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13, color: Color(0xFF11151B)),
+              ),
+            ),
+            const Icon(CupertinoIcons.chevron_forward,
+                size: 14, color: Color(0xFFC8CDD5)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 设置页
 // ---------------------------------------------------------------------------
 
@@ -1636,6 +1976,24 @@ class _SettingsPageState extends State<_SettingsPage> {
     await AppSettings.setDownloadDir(_dirCtl.text);
     if (mounted) {
       setState(() => _tip = '下载目录已保存：${AppSettings.downloadDir.value}');
+    }
+  }
+
+  /// 打开文件夹浏览器，选完直接保存
+  Future<void> _browseDir() async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _FolderPicker(initial: _dirCtl.text.trim()),
+    );
+
+    if (picked == null || picked.isEmpty) return;
+
+    _dirCtl.text = picked;
+    await AppSettings.setDownloadDir(picked);
+    if (mounted) {
+      setState(() => _tip = '下载目录已切换：$picked');
     }
   }
 
@@ -1796,20 +2154,52 @@ class _SettingsPageState extends State<_SettingsPage> {
         const Text('下载目录',
             style: TextStyle(fontSize: 13.5, color: Color(0xFF11151B))),
         const SizedBox(height: 8),
-        TextField(
-          controller: _dirCtl,
-          style: const TextStyle(fontSize: 12.5),
-          decoration: InputDecoration(
-            isDense: true,
-            hintText: AppSettings.defaultDownloadDir,
-            hintStyle: const TextStyle(fontSize: 12),
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _dirCtl,
+                style: const TextStyle(fontSize: 12.5),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: AppSettings.defaultDownloadDir,
+                  hintStyle: const TextStyle(fontSize: 12),
+                  contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
             ),
-          ),
+            const SizedBox(width: 8),
+            GestureDetector(
+              onTap: _browseDir,
+              child: Container(
+                height: 40,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF2F4F8),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(CupertinoIcons.folder,
+                        size: 14, color: Color(0xFF5B6472)),
+                    SizedBox(width: 5),
+                    Text('浏览',
+                        style: TextStyle(
+                            fontSize: 12.5, color: Color(0xFF5B6472))),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
+        const SizedBox(height: 6),
+        const Text('可指定手机任意可写目录，例如 /storage/emulated/0/Music',
+            style: TextStyle(fontSize: 11, color: Color(0xFF9AA0A8))),
         const SizedBox(height: 10),
         Row(
           children: [
@@ -1898,7 +2288,10 @@ class _SettingsPageState extends State<_SettingsPage> {
           CupertinoIcons.checkmark_circle_fill,
           const Color(0xFF2E9E6B)
         ),
-      TestState.fail => (CupertinoIcons.xmark_circle_fill, const Color(0xFFC0392B)),
+      TestState.fail => (
+          CupertinoIcons.xmark_circle_fill,
+          const Color(0xFFC0392B)
+        ),
     };
 
     return Padding(
