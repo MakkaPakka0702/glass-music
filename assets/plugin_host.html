@@ -470,9 +470,16 @@
     }
   };
 
+  /* ================= 调用插件方法 =================
+   * 关键：洛雪源失败时必须把「真实错误」传出去。
+   * 之前这里用 .catch(() => undefined) 把错误吞了，
+   * 界面上只会看到含糊的「音源没有返回下载地址」。 */
   window.__hostInvokeAndReply = function (reqId, id, method, argsJson) {
     var fail = function (e) {
-      callDart('result', { id: reqId, ok: false, error: String((e && e.message) || e) });
+      callDart('result', {
+        id: reqId, ok: false,
+        error: String((e && e.message) || e)
+      });
     };
 
     var entry = plugins[id];
@@ -487,21 +494,40 @@
       var reg = lxRegistry[id];
       var handlers = (reg && reg.handlers['request']) || [];
       if (!handlers.length) return fail(new Error('洛雪源没有注册 request 处理器'));
+
       var source = args[0];
       var info = args[1] || {};
       var action = method;
+
       run = function () {
-        var results = handlers.map(function (h) {
-          try { return h({ source: source, action: action, info: info }); }
-          catch (e) { return Promise.reject(e); }
-        });
-        return Promise.all(results.map(function (p) { return Promise.resolve(p).catch(function () { return undefined; }); }))
-          .then(function (list) {
-            for (var i = 0; i < list.length; i++) {
-              if (list[i] !== undefined && list[i] !== null) return list[i];
+        var errors = [];
+
+        var tasks = handlers.map(function (h) {
+          var p;
+          try {
+            p = h({ source: source, action: action, info: info });
+          } catch (e) {
+            errors.push(String((e && e.message) || e));
+            return Promise.resolve(undefined);
+          }
+          return Promise.resolve(p).then(
+            function (v) { return v; },
+            function (e) {
+              errors.push(String((e && e.message) || e));
+              return undefined;
             }
-            return null;
-          });
+          );
+        });
+
+        return Promise.all(tasks).then(function (list) {
+          for (var i = 0; i < list.length; i++) {
+            if (list[i] !== undefined && list[i] !== null) return list[i];
+          }
+          // 没有任何结果 —— 把插件的真实报错抛出去
+          throw new Error(
+            errors.length ? errors.join('\n\n') : '音源没有返回结果'
+          );
+        });
       };
     } else {
       var fn2 = entry.plugin[method];
