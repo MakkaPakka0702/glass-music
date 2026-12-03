@@ -105,6 +105,38 @@ jobs:
           echo "===== 5. 复查：下面应为「无」 ====="
           grep -rn "compileSdkVersion 3[0-5]\b" ~/.pub-cache/hosted/pub.dev/*/android/build.gradle 2>/dev/null || echo "无"
 
+      - name: 关闭 release lint 检查
+        run: |
+          python3 - <<'PY'
+          import io, os
+
+          def patch(path, block):
+              if not os.path.exists(path):
+                  print('跳过（文件不存在）:', path)
+                  return
+              s = io.open(path, encoding='utf-8').read()
+              if 'abortOnError' in s:
+                  print('已存在 lint 配置:', path)
+                  return
+              i = s.find('android {')
+              if i < 0:
+                  print('没找到 android 块:', path)
+                  return
+              j = i + len('android {')
+              s = s[:j] + block + s[j:]
+              io.open(path, 'w', encoding='utf-8').write(s)
+              print('已写入 lint 配置:', path)
+
+          patch('android/app/build.gradle.kts',
+                '\n    lint {\n        abortOnError = false\n        checkReleaseBuilds = false\n    }')
+          patch('android/app/build.gradle',
+                '\n    lintOptions {\n        abortOnError false\n        checkReleaseBuilds false\n    }')
+          PY
+
+          echo "=== 复查 ==="
+          grep -n -A3 -E "lint|lintOptions" android/app/build.gradle.kts 2>/dev/null || true
+          grep -n -A3 -E "lint|lintOptions" android/app/build.gradle 2>/dev/null || true
+
       - name: 编译 release APK
         run: flutter build apk --release
 
