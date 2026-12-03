@@ -178,6 +178,36 @@ class PluginHost {
         given.forEach((k, v) => headers['$k'] = '$v');
       }
 
+      final timeout =
+          Duration(milliseconds: (p['timeout'] as num?)?.toInt() ?? 20000);
+      final hasRange = headers.keys.any((k) => k.toLowerCase() == 'range');
+
+      // 探测音频直链：按字节读并截断，绝不把整首歌拉进内存
+      if (hasRange) {
+        final res = await _dio.request<List<int>>(
+          url,
+          data: p['body'],
+          options: Options(
+            method: '${p['method'] ?? 'GET'}'.toUpperCase(),
+            headers: headers,
+            responseType: ResponseType.bytes,
+            followRedirects: true,
+            validateStatus: (_) => true,
+            receiveTimeout: timeout,
+            sendTimeout: const Duration(seconds: 20),
+          ),
+        );
+        final bytes = res.data ?? const <int>[];
+        final capped = bytes.length > 4096 ? bytes.sublist(0, 4096) : bytes;
+        return {
+          'status': res.statusCode ?? 0,
+          // 一字节一字符：长度信息不丢
+          'data': String.fromCharCodes(capped),
+          'url': res.realUri.toString(),
+          'headers': res.headers.map.map((k, v) => MapEntry(k, v.join(', '))),
+        };
+      }
+
       final res = await _dio.request<String>(
         url,
         data: p['body'],
@@ -187,9 +217,7 @@ class PluginHost {
           responseType: ResponseType.plain,
           followRedirects: true,
           validateStatus: (_) => true,
-          receiveTimeout: Duration(
-            milliseconds: (p['timeout'] as num?)?.toInt() ?? 20000,
-          ),
+          receiveTimeout: timeout,
           sendTimeout: const Duration(seconds: 20),
         ),
       );

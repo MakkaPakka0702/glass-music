@@ -40,9 +40,8 @@ Future<void> refreshSources() async {
         for (final s in srcs) {
           if (s is! Map) continue;
           final m = s.cast<String, dynamic>();
-          final qs = ((m['qualitys'] as List?) ?? const [])
-              .map((e) => '$e')
-              .toList();
+          final qs =
+              ((m['qualitys'] as List?) ?? const []).map((e) => '$e').toList();
           refs.add(SourceRef(
             pluginId: f.id,
             kind: 'lx',
@@ -247,20 +246,20 @@ class _SearchPageState extends State<_SearchPage> {
     super.dispose();
   }
 
-  Future<List<Map<String, dynamic>>> _doSearch(SourceRef ref, String q) async {
+  Future<List<Map<String, dynamic>>> _doSearch(
+      SourceRef ref, String q) async {
     if (ref.kind == 'error') {
       throw Exception(ref.error ?? '该音源加载失败');
     }
 
-    List<Map<String, dynamic>> items;
+    var items = <Map<String, dynamic>>[];
 
     if (ref.isLx) {
       items = await SearchEngine.search(ref.platform, q, page: 1);
     } else {
-      final res =
-          await PluginHost.instance.invoke(ref.pluginId, 'search', [q, 1, 'music']);
+      final res = await PluginHost.instance
+          .invoke(ref.pluginId, 'search', [q, 1, 'music']);
       final rawList = res is Map ? res['data'] : res;
-      items = <Map<String, dynamic>>[];
       if (rawList is List) {
         for (final e in rawList) {
           if (e is Map) items.add(e.cast<String, dynamic>());
@@ -270,7 +269,8 @@ class _SearchPageState extends State<_SearchPage> {
 
     for (final it in items) {
       it['_source'] = ref.platform;
-      if (it['qualities'] == null || (it['qualities'] as List).isEmpty) {
+      final rawQ = it['qualities'];
+      if (rawQ == null || (rawQ is List && rawQ.isEmpty)) {
         it['qualities'] = ref.qualities.map((t) => {'type': t}).toList();
       }
     }
@@ -318,7 +318,7 @@ class _SearchPageState extends State<_SearchPage> {
     final ref = selectedSource.value;
     if (ref == null) return;
 
-    final qs = <String>[];
+    var qs = <String>[];
     final raw = item['qualities'];
     if (raw is List) {
       for (final q in raw) {
@@ -332,7 +332,15 @@ class _SearchPageState extends State<_SearchPage> {
     if (qs.isEmpty) qs = List<String>.from(ref.qualities);
     if (qs.isEmpty) qs = ['128k'];
 
-    const order = ['atmos', 'hires', 'flac24bit', 'flac', '320k', '192k', '128k'];
+    const order = [
+      'atmos',
+      'hires',
+      'flac24bit',
+      'flac',
+      '320k',
+      '192k',
+      '128k'
+    ];
     qs.sort((a, b) {
       final ia = order.indexOf(a);
       final ib = order.indexOf(b);
@@ -446,12 +454,16 @@ class _SearchPageState extends State<_SearchPage> {
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: on
-                    ? (broken ? const Color(0xFFC0392B) : const Color(0xFF2F6BFF))
+                    ? (broken
+                        ? const Color(0xFFC0392B)
+                        : const Color(0xFF2F6BFF))
                     : Colors.white,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: on
-                      ? (broken ? const Color(0xFFC0392B) : const Color(0xFF2F6BFF))
+                      ? (broken
+                          ? const Color(0xFFC0392B)
+                          : const Color(0xFF2F6BFF))
                       : const Color(0x14000000),
                 ),
               ),
