@@ -30,7 +30,7 @@
     error: function () {}, debug: function () {}
   };
 
-  /* ================= axios 垫片：请求全部转给 Dart ================= */
+  /* ================= axios 垫片 ================= */
   function buildUrl(url, params) {
     if (!params) return url;
     var u = new URL(url);
@@ -127,7 +127,280 @@
     }
   };
 
-  /* 缺失依赖：用到时报一句听得懂的中文 */
+  /* ================= MD5（纯 JS，同步） ================= */
+  var MD5_S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+               5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+               4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+               6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  var MD5_K = (function () {
+    var k = new Uint32Array(64);
+    for (var i = 0; i < 64; i++) k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+    return k;
+  })();
+
+  function rotl32(x, n) { return ((x << n) | (x >>> (32 - n))) >>> 0; }
+
+  function md5(input) {
+    var bytes = new TextEncoder().encode(String(input));
+    var len = bytes.length;
+    var bitLen = len * 8;
+    var total = (((len + 8) >> 6) + 1) * 64;
+    var buf = new Uint8Array(total);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    var dv = new DataView(buf.buffer);
+    dv.setUint32(total - 8, bitLen >>> 0, true);
+    dv.setUint32(total - 4, Math.floor(bitLen / 4294967296) >>> 0, true);
+
+    var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+
+    for (var off = 0; off < total; off += 64) {
+      var M = new Uint32Array(16);
+      for (var j = 0; j < 16; j++) M[j] = dv.getUint32(off + j * 4, true);
+      var A = a0, B = b0, C = c0, D = d0;
+      for (var i = 0; i < 64; i++) {
+        var F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + MD5_K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        B = (B + rotl32(F, MD5_S[i])) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0;
+      c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+
+    function hexLE(x) {
+      var s = '';
+      for (var i = 0; i < 4; i++) {
+        s += ((x >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+      }
+      return s;
+    }
+    return hexLE(a0) + hexLE(b0) + hexLE(c0) + hexLE(d0);
+  }
+
+  /* ================= AES-128-ECB（纯 JS，同步） ================= */
+  function rotl8(x, n) { return ((x << n) | (x >> (8 - n))) & 0xff; }
+
+  var AES_SBOX = (function () {
+    var s = new Uint8Array(256);
+    var p = 1, q = 1;
+    do {
+      p = (p ^ (p << 1) ^ ((p & 0x80) ? 0x1b : 0)) & 0xff;
+      q = (q ^ (q << 1)) & 0xff;
+      q = (q ^ (q << 2)) & 0xff;
+      q = (q ^ (q << 4)) & 0xff;
+      if (q & 0x80) q ^= 0x09;
+      var x = (q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4)) & 0xff;
+      s[p] = (x ^ 0x63) & 0xff;
+    } while (p !== 1);
+    s[0] = 0x63;
+    return s;
+  })();
+
+  function xtime(b) { return ((b << 1) ^ ((b & 0x80) ? 0x1b : 0)) & 0xff; }
+
+  function aesExpandKey(key) {
+    var w = new Uint8Array(176);
+    for (var i = 0; i < 16; i++) w[i] = key[i];
+    var rcon = 1;
+    for (var i2 = 16; i2 < 176; i2 += 4) {
+      var t0 = w[i2 - 4], t1 = w[i2 - 3], t2 = w[i2 - 2], t3 = w[i2 - 1];
+      if (i2 % 16 === 0) {
+        var tmp = t0;
+        t0 = AES_SBOX[t1] ^ rcon;
+        t1 = AES_SBOX[t2];
+        t2 = AES_SBOX[t3];
+        t3 = AES_SBOX[tmp];
+        rcon = xtime(rcon);
+      }
+      w[i2]     = w[i2 - 16] ^ t0;
+      w[i2 + 1] = w[i2 - 15] ^ t1;
+      w[i2 + 2] = w[i2 - 14] ^ t2;
+      w[i2 + 3] = w[i2 - 13] ^ t3;
+    }
+    return w;
+  }
+
+  function aesEncryptBlock(input, w, out, outOff) {
+    var s = new Uint8Array(16);
+    var i, c, r;
+    for (i = 0; i < 16; i++) s[i] = input[i] ^ w[i];
+
+    for (var round = 1; round < 10; round++) {
+      for (i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
+      var t = new Uint8Array(16);
+      for (c = 0; c < 4; c++) {
+        for (r = 0; r < 4; r++) t[4 * c + r] = s[4 * ((c + r) % 4) + r];
+      }
+      s = t;
+      for (c = 0; c < 4; c++) {
+        var a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+        s[4 * c]     = xtime(a0) ^ (xtime(a1) ^ a1) ^ a2 ^ a3;
+        s[4 * c + 1] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3;
+        s[4 * c + 2] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3);
+        s[4 * c + 3] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3);
+      }
+      for (i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
+    }
+
+    for (i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
+    var t2 = new Uint8Array(16);
+    for (c = 0; c < 4; c++) {
+      for (r = 0; r < 4; r++) t2[4 * c + r] = s[4 * ((c + r) % 4) + r];
+    }
+    for (i = 0; i < 16; i++) out[outOff + i] = t2[i] ^ w[160 + i];
+  }
+
+  function aesEcbEncryptBytes(plain, keyBytes) {
+    var key = new Uint8Array(16);
+    for (var i = 0; i < 16; i++) key[i] = keyBytes[i] || 0;
+    var w = aesExpandKey(key);
+
+    var padLen = 16 - (plain.length % 16);
+    var total = plain.length + padLen;
+    var data = new Uint8Array(total);
+    data.set(plain);
+    for (var k = plain.length; k < total; k++) data[k] = padLen;
+
+    var out = new Uint8Array(total);
+    var block = new Uint8Array(16);
+    for (var off = 0; off < total; off += 16) {
+      for (var b = 0; b < 16; b++) block[b] = data[off + b];
+      aesEncryptBlock(block, w, out, off);
+    }
+    return out;
+  }
+
+  /* ================= LX（洛雪）运行时 ================= */
+  var lxRegistry = {};
+
+  function summarizeSources(sources) {
+    var out = [];
+    Object.keys(sources || {}).forEach(function (k) {
+      var s = sources[k] || {};
+      out.push({
+        key: k,
+        name: s.name || k,
+        type: s.type || 'music',
+        actions: s.actions || [],
+        qualitys: s.qualitys || []
+      });
+    });
+    return out;
+  }
+
+  function createLxApi(id, rawScript) {
+    var reg = { sources: null, handlers: {}, status: null, info: null };
+    lxRegistry[id] = reg;
+
+    return {
+      EVENT_NAMES: {
+        request: 'request',
+        inited: 'inited',
+        updateAlert: 'updateAlert'
+      },
+      env: 'mobile',
+      version: '2.0.0',
+      currentScriptInfo: {
+        name: id,
+        description: '',
+        version: '',
+        author: '',
+        homepage: '',
+        rawScript: rawScript || ''
+      },
+      on: function (eventName, handler) {
+        if (typeof handler !== 'function') return;
+        (reg.handlers[eventName] || (reg.handlers[eventName] = [])).push(handler);
+      },
+      send: function (eventName, data) {
+        if (eventName === 'inited') {
+          reg.status = data ? data.status : null;
+          if (data && data.sources) reg.sources = data.sources;
+        }
+      },
+      request: function (url, options, callback) {
+        var o = options || {};
+        var headers = {};
+        if (o.headers) {
+          Object.keys(o.headers).forEach(function (k) { headers[k] = String(o.headers[k]); });
+        }
+        var body = null;
+        if (o.body != null) {
+          body = typeof o.body === 'string' ? o.body : qs.stringify(o.body);
+        } else if (o.form != null) {
+          body = typeof o.form === 'string' ? o.form : qs.stringify(o.form);
+          if (!headers['Content-Type']) {
+            headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          }
+        }
+        callDart('http', {
+          url: url,
+          method: String(o.method || 'get').toUpperCase(),
+          headers: headers,
+          body: body,
+          timeout: o.timeout || 20000
+        }).then(function (res) {
+          if (typeof callback !== 'function') return;
+          if (res && res.error) return callback(new Error(res.error), null);
+          callback(null, {
+            statusCode: res.status,
+            headers: res.headers || {},
+            body: res.data == null ? '' : res.data
+          });
+        }, function (e) {
+          if (typeof callback === 'function') callback(e, null);
+        });
+      },
+      utils: {
+        crypto: {
+          md5: function (str) { return md5(str); },
+          aesEncrypt: function (data, mode, key, iv) {
+            var keyBytes = new TextEncoder().encode(String(key || ''));
+            var plain = new TextEncoder().encode(String(data));
+            if (keyBytes.length !== 16) {
+              throw new Error('AES 目前只支持 128 位密钥，收到 ' + keyBytes.length + ' 字节');
+            }
+            return aesEcbEncryptBytes(plain, keyBytes);
+          },
+          rsaEncrypt: function () {
+            throw new Error('utils.crypto.rsaEncrypt 暂未实现');
+          },
+          randomBytes: function (n) {
+            var len = n || 8;
+            var arr = new Uint8Array(len);
+            if (window.crypto && window.crypto.getRandomValues) {
+              window.crypto.getRandomValues(arr);
+            } else {
+              for (var i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * 256);
+            }
+            return arr;
+          }
+        },
+        buffer: {
+          from: function (data) { return data; },
+          bufToString: function (buf, fmt) {
+            if (typeof buf === 'string') return buf;
+            var bytes = (buf instanceof Uint8Array) ? buf : new Uint8Array(buf);
+            if (fmt === 'hex') {
+              var s = '';
+              for (var i = 0; i < bytes.length; i++) {
+                s += bytes[i].toString(16).padStart(2, '0');
+              }
+              return s;
+            }
+            return Array.prototype.slice.call(bytes).join(',');
+          }
+        }
+      }
+    };
+  }
+
+  /* ================= 缺失依赖 ================= */
   function missing(name) {
     return new Proxy({}, {
       get: function (_t, prop) {
@@ -150,6 +423,9 @@
   var plugins = {};
 
   window.__hostTryLoad = function (id, code) {
+    var api = createLxApi(id, code);
+    window.lx = api;
+
     try {
       var mod = { exports: {} };
       var fn = new Function(
@@ -157,16 +433,35 @@
         code + '\n//# sourceURL=' + id + '.js'
       );
       fn(mod, mod.exports, makeRequire, axios, quiet);
+
+      var reg = lxRegistry[id];
+
+      // ① 洛雪格式：靠 send(inited, { sources }) 声明自己
+      if (reg && reg.sources) {
+        plugins[id] = { __kind: 'lx', id: id };
+        return {
+          ok: true,
+          value: {
+            platform: id,
+            version: api.currentScriptInfo.version || '',
+            kind: 'lx',
+            sources: summarizeSources(reg.sources)
+          }
+        };
+      }
+
+      // ② MusicFree 格式
       var exp = mod.exports && mod.exports.__esModule ? mod.exports.default : mod.exports;
       if (!exp || typeof exp !== 'object') {
-        throw new Error('插件没有导出对象（module.exports 为空）');
+        throw new Error('插件既没有 module.exports，也没有洛雪格式的 send(inited, ...) 声明');
       }
-      plugins[id] = exp;
+      plugins[id] = { __kind: 'musicfree', plugin: exp };
       return {
         ok: true,
         value: {
           platform: exp.platform || id,
           version: exp.version || '',
+          kind: 'musicfree',
           methods: Object.keys(exp).filter(function (k) { return typeof exp[k] === 'function'; })
         }
       };
@@ -179,17 +474,43 @@
     var fail = function (e) {
       callDart('result', { id: reqId, ok: false, error: String((e && e.message) || e) });
     };
-    var plugin = plugins[id];
-    if (!plugin) return fail(new Error('插件未加载：' + id));
 
-    var fn = plugin[method];
-    if (typeof fn !== 'function') return fail(new Error('插件没有实现 ' + method));
+    var entry = plugins[id];
+    if (!entry) return fail(new Error('插件未加载：' + id));
 
     var args;
     try { args = JSON.parse(argsJson || '[]'); } catch (e) { return fail(new Error('参数解析失败')); }
 
+    var run;
+
+    if (entry.__kind === 'lx') {
+      var reg = lxRegistry[id];
+      var handlers = (reg && reg.handlers['request']) || [];
+      if (!handlers.length) return fail(new Error('洛雪源没有注册 request 处理器'));
+      var source = args[0];
+      var info = args[1] || {};
+      var action = method;
+      run = function () {
+        var results = handlers.map(function (h) {
+          try { return h({ source: source, action: action, info: info }); }
+          catch (e) { return Promise.reject(e); }
+        });
+        return Promise.all(results.map(function (p) { return Promise.resolve(p).catch(function () { return undefined; }); }))
+          .then(function (list) {
+            for (var i = 0; i < list.length; i++) {
+              if (list[i] !== undefined && list[i] !== null) return list[i];
+            }
+            return null;
+          });
+      };
+    } else {
+      var fn2 = entry.plugin[method];
+      if (typeof fn2 !== 'function') return fail(new Error('插件没有实现 ' + method));
+      run = function () { return fn2.apply(entry.plugin, args); };
+    }
+
     Promise.resolve()
-      .then(function () { return fn.apply(plugin, args); })
+      .then(run)
       .then(function (data) {
         callDart('result', { id: reqId, ok: true, data: data === undefined ? null : data });
       })
