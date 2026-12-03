@@ -11,7 +11,7 @@ class PluginException implements Exception {
   String toString() => message;
 }
 
-/// WebView 里的 JS 运行时 + 网络转发
+/// WebView 里的 JS 运行时 + 网络转发（网络请求由 Dart 发出，绕开 CORS）
 class PluginHost {
   PluginHost._();
   static final PluginHost instance = PluginHost._();
@@ -109,7 +109,7 @@ class PluginHost {
     return null;
   }
 
-  /// 真正的网络请求在 Dart 侧发出 —— 所以完全没有 CORS 问题
+  /// 真正的网络请求在 Dart 侧发出
   Future<Map<String, dynamic>> _http(Map<String, dynamic> p) async {
     final url = '${p['url'] ?? ''}';
     try {

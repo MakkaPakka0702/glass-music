@@ -1,10 +1,15 @@
+import 'dart:io';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:permission_handler/permission_handler.dart';
 
+import 'downloader.dart';
 import 'plugin_host.dart';
 import 'plugin_store.dart';
+import 'settings.dart';
 
 final ValueNotifier<List<PluginFile>> pluginList =
     ValueNotifier<List<PluginFile>>(const <PluginFile>[]);
@@ -22,6 +27,7 @@ Future<void> refreshPlugins() async {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LiquidGlassWidgets.initialize();
+  await AppSettings.load();
 
   runApp(
     LiquidGlassWidgets.wrap(
@@ -100,11 +106,10 @@ class _HomePageState extends State<HomePage> {
           IndexedStack(
             index: _index,
             children: [
-              _SearchPage(onOpenPlugins: () => setState(() => _index = 3)),
-              const _PlaceholderPage(
-                  title: '下载', icon: CupertinoIcons.arrow_down_circle),
-              const _PlaceholderPage(title: '文件', icon: CupertinoIcons.folder),
-              const _PluginsPage(),
+              _SearchPage(onOpenSettings: () => setState(() => _index = 3)),
+              const _DownloadsPage(),
+              const _FilesPage(),
+              const _SettingsPage(),
             ],
           ),
           const Positioned(
@@ -143,9 +148,9 @@ class _HostWebView extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class _SearchPage extends StatefulWidget {
-  const _SearchPage({required this.onOpenPlugins});
+  const _SearchPage({required this.onOpenSettings});
 
-  final VoidCallback onOpenPlugins;
+  final VoidCallback onOpenSettings;
 
   @override
   State<_SearchPage> createState() => _SearchPageState();
@@ -242,12 +247,87 @@ class _SearchPageState extends State<_SearchPage> {
     }
   }
 
+  Future<void> _openQualitySheet(Map<String, dynamic> item) async {
+    final pluginId = selectedPluginId.value;
+    if (pluginId == null) return;
+
+    final qs = <String>[];
+    final raw = item['qualities'];
+    if (raw is List) {
+      for (final q in raw) {
+        if (q is Map && q['type'] != null) {
+          qs.add('${q['type']}');
+        } else if (q is String) {
+          qs.add(q);
+        }
+      }
+    }
+    if (qs.isEmpty) qs.add('128k');
+
+    const labels = {
+      '128k': '标准 128k',
+      '192k': '较高 192k',
+      '320k': '高品质 320k',
+      'flac': '无损 FLAC',
+      'flac24bit': 'Hi-Res 24bit',
+      'hires': 'Hi-Res',
+    };
+
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 18, 20, 8),
+              child: Text(
+                '选择音质下载',
+                style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF11151B)),
+              ),
+            ),
+            for (final q in qs)
+              ListTile(
+                dense: true,
+                title: Text(labels[q] ?? q,
+                    style: const TextStyle(
+                        fontSize: 14, color: Color(0xFF11151B))),
+                trailing: const Icon(CupertinoIcons.chevron_down,
+                    size: 14, color: Color(0xFFC2C7CF)),
+                onTap: () => Navigator.pop(ctx, q),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+
+    if (picked != null) {
+      DownloadManager.instance.add(pluginId, item, picked);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已加入下载：${item['title'] ?? ''} · $picked'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
   Widget _sourceChips() {
     final plugins = pluginList.value;
 
     if (plugins.isEmpty) {
       return GestureDetector(
-        onTap: widget.onOpenPlugins,
+        onTap: widget.onOpenSettings,
         behavior: HitTestBehavior.opaque,
         child: Container(
           height: 34,
@@ -258,7 +338,7 @@ class _SearchPageState extends State<_SearchPage> {
             borderRadius: BorderRadius.circular(10),
           ),
           child: const Text(
-            '还没有音源，点这里添加 .js 插件',
+            '还没有音源，点这里去设置页添加 .js 插件',
             style: TextStyle(fontSize: 12, color: Color(0xFFB26A00)),
           ),
         ),
@@ -284,7 +364,9 @@ class _SearchPageState extends State<_SearchPage> {
                 color: on ? const Color(0xFF2F6BFF) : Colors.white,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: on ? const Color(0xFF2F6BFF) : const Color(0x14000000),
+                  color: on
+                      ? const Color(0xFF2F6BFF)
+                      : const Color(0x14000000),
                 ),
               ),
               child: Text(
@@ -361,7 +443,10 @@ class _SearchPageState extends State<_SearchPage> {
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
       itemCount: _results.length,
       separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (_, i) => _ResultRow(item: _results[i]),
+      itemBuilder: (_, i) => _ResultRow(
+        item: _results[i],
+        onTap: () => _openQualitySheet(_results[i]),
+      ),
     );
   }
 
@@ -445,7 +530,8 @@ class _SearchField extends StatelessWidget {
       child: Row(
         children: [
           const SizedBox(width: 14),
-          const Icon(CupertinoIcons.search, size: 18, color: Color(0xFF9AA0A8)),
+          const Icon(CupertinoIcons.search,
+              size: 18, color: Color(0xFF9AA0A8)),
           const SizedBox(width: 8),
           Expanded(
             child: TextField(
@@ -453,13 +539,15 @@ class _SearchField extends StatelessWidget {
               focusNode: focusNode,
               textInputAction: TextInputAction.search,
               onSubmitted: (_) => onSubmit(),
-              style: const TextStyle(fontSize: 15, color: Color(0xFF11151B)),
+              style:
+                  const TextStyle(fontSize: 15, color: Color(0xFF11151B)),
               cursorHeight: 18,
               decoration: const InputDecoration(
                 isDense: true,
                 border: InputBorder.none,
                 hintText: '搜索歌曲、歌手、专辑',
-                hintStyle: TextStyle(fontSize: 15, color: Color(0xFFA8AEB8)),
+                hintStyle:
+                    TextStyle(fontSize: 15, color: Color(0xFFA8AEB8)),
                 contentPadding: EdgeInsets.zero,
               ),
             ),
@@ -527,7 +615,8 @@ class _EmptyHint extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             const Text('输入关键词开始搜索',
-                style: TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
+                style:
+                    TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
           ],
         ),
       ),
@@ -536,9 +625,10 @@ class _EmptyHint extends StatelessWidget {
 }
 
 class _ResultRow extends StatelessWidget {
-  const _ResultRow({required this.item});
+  const _ResultRow({required this.item, required this.onTap});
 
   final Map<String, dynamic> item;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -560,67 +650,231 @@ class _ResultRow extends StatelessWidget {
 
     final sub = [artist, album].where((s) => s.isNotEmpty).join(' · ');
 
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0x0F000000)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w500,
+                        color: Color(0xFF11151B)),
+                  ),
+                  if (sub.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      sub,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 12, color: Color(0xFF9AA0A8)),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (qualities.isNotEmpty) ...[
+              const SizedBox(width: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: qualities
+                    .take(3)
+                    .map((q) => Container(
+                          margin: const EdgeInsets.only(bottom: 3),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF2F4F8),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            q.toUpperCase(),
+                            style: const TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.3,
+                                color: Color(0xFF6E7580)),
+                          ),
+                        ))
+                    .toList(),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 下载页
+// ---------------------------------------------------------------------------
+
+class _DownloadsPage extends StatelessWidget {
+  const _DownloadsPage();
+
+  @override
+  Widget build(BuildContext context) {
+    final topInset = MediaQuery.paddingOf(context).top;
+
+    return ValueListenableBuilder<List<DownloadTask>>(
+      valueListenable: DownloadManager.instance.tasks,
+      builder: (context, tasks, _) {
+        return Padding(
+          padding: EdgeInsets.fromLTRB(16, topInset + 12, 16, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.only(left: 4),
+                    child: Text(
+                      '下载',
+                      style: TextStyle(
+                        fontSize: 30,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.6,
+                        color: Color(0xFF0E1116),
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  if (tasks.any((t) => t.status == DlStatus.done))
+                    GestureDetector(
+                      onTap: DownloadManager.instance.clearDone,
+                      child: const Padding(
+                        padding: EdgeInsets.only(top: 12, right: 4),
+                        child: Text('清除已完成',
+                            style: TextStyle(
+                                fontSize: 12.5, color: Color(0xFF6E7580))),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: tasks.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.only(bottom: 100),
+                          child: Text('还没有下载任务\n在搜索页点一首歌即可下载',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  fontSize: 13, color: Color(0xFF9AA0A8))),
+                        ),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.only(bottom: 120),
+                        itemCount: tasks.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (_, i) => _TaskRow(task: tasks[i]),
+                      ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _TaskRow extends StatelessWidget {
+  const _TaskRow({required this.task});
+
+  final DownloadTask task;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = task;
+    final failed = t.status == DlStatus.failed;
+
+    final statusText = switch (t.status) {
+      DlStatus.failed => t.error ?? '失败',
+      DlStatus.done => '已保存：${t.filePath ?? ''}',
+      DlStatus.queued => '等待中',
+      DlStatus.running => '下载中 ${(t.progress * 100).toStringAsFixed(0)}%',
+    };
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: const Color(0x0F000000)),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  maxLines: 2,
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  t.title,
+                  maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                       fontSize: 14.5,
                       fontWeight: FontWeight.w500,
                       color: Color(0xFF11151B)),
                 ),
-                if (sub.isNotEmpty) ...[
-                  const SizedBox(height: 3),
-                  Text(
-                    sub,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style:
-                        const TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
+              ),
+              if (t.status == DlStatus.running)
+                GestureDetector(
+                  onTap: () => DownloadManager.instance.cancel(t),
+                  behavior: HitTestBehavior.opaque,
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(CupertinoIcons.xmark_circle_fill,
+                        size: 18, color: Color(0xFFAAB0B8)),
                   ),
-                ],
-              ],
+                ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '${t.artist} · ${t.quality}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(
+              value: t.progress.clamp(0.0, 1.0),
+              minHeight: 4,
+              backgroundColor: const Color(0xFFF0F2F6),
+              valueColor: AlwaysStoppedAnimation<Color>(
+                failed ? const Color(0xFFE05B4B) : const Color(0xFF2F6BFF),
+              ),
             ),
           ),
-          if (qualities.isNotEmpty) ...[
-            const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: qualities
-                  .take(3)
-                  .map((q) => Container(
-                        margin: const EdgeInsets.only(bottom: 3),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 7, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF2F4F8),
-                          borderRadius: BorderRadius.circular(5),
-                        ),
-                        child: Text(
-                          q.toUpperCase(),
-                          style: const TextStyle(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 0.3,
-                              color: Color(0xFF6E7580)),
-                        ),
-                      ))
-                  .toList(),
+          const SizedBox(height: 6),
+          Text(
+            statusText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              color: failed ? const Color(0xFFC0392B) : const Color(0xFF9AA0A8),
             ),
-          ],
+          ),
         ],
       ),
     );
@@ -628,19 +882,282 @@ class _ResultRow extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// 音源管理页
+// 文件页
 // ---------------------------------------------------------------------------
 
-class _PluginsPage extends StatefulWidget {
-  const _PluginsPage();
+class _FilesPage extends StatefulWidget {
+  const _FilesPage();
 
   @override
-  State<_PluginsPage> createState() => _PluginsPageState();
+  State<_FilesPage> createState() => _FilesPageState();
 }
 
-class _PluginsPageState extends State<_PluginsPage> {
-  String? _tip;
+class _FilesPageState extends State<_FilesPage> {
+  List<File> _files = [];
   bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final dir = Directory(AppSettings.downloadDir.value);
+      if (!await dir.exists()) {
+        if (!mounted) return;
+        setState(() {
+          _files = [];
+          _busy = false;
+          _error = '目录还不存在：${AppSettings.downloadDir.value}';
+        });
+        return;
+      }
+      final out = <File>[];
+      await for (final e in dir.list()) {
+        if (e is File) out.add(e);
+      }
+      out.sort((a, b) => b.path.compareTo(a.path));
+      if (!mounted) return;
+      setState(() {
+        _files = out;
+        _busy = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final s = '$e';
+      setState(() {
+        _error = s.contains('Permission') || s.contains('Access')
+            ? '没有读取权限，请到「设置」页授予「所有文件访问权限」'
+            : s;
+        _busy = false;
+      });
+    }
+  }
+
+  String _sizeText(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final topInset = MediaQuery.paddingOf(context).top;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, topInset + 12, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(left: 4),
+                child: Text(
+                  '文件',
+                  style: TextStyle(
+                    fontSize: 30,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.6,
+                    color: Color(0xFF0E1116),
+                  ),
+                ),
+              ),
+              const Spacer(),
+              GestureDetector(
+                onTap: _busy ? null : _load,
+                child: const Padding(
+                  padding: EdgeInsets.only(top: 12, right: 4),
+                  child: Text('刷新',
+                      style: TextStyle(
+                          fontSize: 12.5, color: Color(0xFF6E7580))),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Padding(
+            padding: const EdgeInsets.only(left: 4, bottom: 12),
+            child: Text(
+              AppSettings.downloadDir.value,
+              style: const TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8)),
+            ),
+          ),
+          Expanded(
+            child: _busy
+                ? const Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+                : _error != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 100),
+                          child: Text(
+                            _error!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                fontSize: 12.5, color: Color(0xFFC0392B)),
+                          ),
+                        ),
+                      )
+                    : _files.isEmpty
+                        ? const Center(
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 100),
+                              child: Text('这个目录里还没有文件',
+                                  style: TextStyle(
+                                      fontSize: 13,
+                                      color: Color(0xFF9AA0A8))),
+                            ),
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.only(bottom: 120),
+                            itemCount: _files.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (_, i) {
+                              final f = _files[i];
+                              final name = f.uri.pathSegments.last;
+                              final size = f.lengthSync();
+                              return Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16, vertical: 12),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                      color: const Color(0x0F000000)),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(name,
+                                              maxLines: 1,
+                                              overflow:
+                                                  TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                  fontSize: 14,
+                                                  color:
+                                                      Color(0xFF11151B))),
+                                          const SizedBox(height: 3),
+                                          Text(_sizeText(size),
+                                              style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: Color(0xFF9AA0A8))),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 设置页（下载设置 + 音源管理）
+// ---------------------------------------------------------------------------
+
+class _SettingsPage extends StatefulWidget {
+  const _SettingsPage();
+
+  @override
+  State<_SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<_SettingsPage> {
+  late final TextEditingController _dirCtl;
+  String _perm = '检查中…';
+  bool _busy = false;
+  String? _tip;
+
+  @override
+  void initState() {
+    super.initState();
+    _dirCtl = TextEditingController(text: AppSettings.downloadDir.value);
+    _checkPerm();
+  }
+
+  @override
+  void dispose() {
+    _dirCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkPerm() async {
+    PermissionStatus s;
+    try {
+      s = await Permission.manageExternalStorage.status;
+    } catch (_) {
+      s = await Permission.storage.status;
+    }
+    if (!mounted) return;
+    setState(() => _perm = s.isGranted ? '已授予' : '未授予');
+  }
+
+  Future<void> _requestPerm() async {
+    try {
+      final s = await Permission.manageExternalStorage.request();
+      if (s.isGranted) {
+        if (mounted) setState(() => _perm = '已授予');
+        return;
+      }
+      final s2 = await Permission.storage.request();
+      if (mounted) {
+        setState(() => _perm = s2.isGranted
+            ? '已授予'
+            : '未授予 — 请在弹出的系统页里开启「允许管理所有文件」');
+      }
+    } catch (e) {
+      if (mounted) setState(() => _perm = '授权失败：$e');
+    }
+  }
+
+  Future<void> _saveDir() async {
+    await AppSettings.setDownloadDir(_dirCtl.text);
+    if (mounted) {
+      setState(() => _tip = '下载目录已保存：${AppSettings.downloadDir.value}');
+    }
+  }
+
+  Future<void> _run(Future<void> Function() fn) async {
+    setState(() => _busy = true);
+    try {
+      await fn();
+    } catch (e) {
+      if (mounted) setState(() => _tip = '失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _importFile() => _run(() async {
+        final name = await PluginStore.importFile();
+        await refreshPlugins();
+        if (mounted) {
+          setState(() => _tip = name == null ? '没有选择文件' : '已导入 $name');
+        }
+      });
 
   Future<void> _importByUrl() async {
     final controller = TextEditingController();
@@ -662,28 +1179,20 @@ class _PluginsPageState extends State<_PluginsPage> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
           TextButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: const Text('导入'),
-          ),
+              onPressed: () => Navigator.pop(ctx, controller.text),
+              child: const Text('导入')),
         ],
       ),
     );
     if (url == null || url.trim().isEmpty) return;
 
-    setState(() => _busy = true);
-    try {
+    await _run(() async {
       final name = await PluginStore.importFromUrl(url);
       await refreshPlugins();
       if (mounted) setState(() => _tip = '已导入 $name');
-    } catch (e) {
-      if (mounted) setState(() => _tip = '导入失败：$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    });
   }
 
   Future<void> _importByPaste() async {
@@ -723,29 +1232,21 @@ class _PluginsPageState extends State<_PluginsPage> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
           TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('导入'),
-          ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('导入')),
         ],
       ),
     );
     if (ok != true) return;
 
-    setState(() => _busy = true);
-    try {
-      final name =
-          await PluginStore.importFromText(codeCtl.text, nameCtl.text);
+    await _run(() async {
+      final name = await PluginStore.importFromText(codeCtl.text, nameCtl.text);
       await refreshPlugins();
       if (mounted) setState(() => _tip = '已导入 $name');
-    } catch (e) {
-      if (mounted) setState(() => _tip = '导入失败：$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    });
   }
 
   Future<void> _delete(PluginFile p) async {
@@ -754,149 +1255,27 @@ class _PluginsPageState extends State<_PluginsPage> {
     if (mounted) setState(() => _tip = '已删除 ${p.id}');
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final topInset = MediaQuery.paddingOf(context).top;
+  Widget _sectionTitle(String t) => Padding(
+        padding: const EdgeInsets.only(left: 4, top: 18, bottom: 8),
+        child: Text(
+          t,
+          style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF8B93A1)),
+        ),
+      );
 
-    return ValueListenableBuilder<List<PluginFile>>(
-      valueListenable: pluginList,
-      builder: (context, plugins, _) {
-        return Padding(
-          padding: EdgeInsets.fromLTRB(16, topInset + 12, 16, 0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Padding(
-                padding: EdgeInsets.only(left: 4),
-                child: Text(
-                  '音源',
-                  style: TextStyle(
-                    fontSize: 30,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.6,
-                    color: Color(0xFF0E1116),
-                  ),
-                ),
-              ),
-              const Padding(
-                padding: EdgeInsets.only(left: 4, top: 4, bottom: 14),
-                child: Text(
-                  '支持 MusicFree 格式的 .js 插件',
-                  style: TextStyle(fontSize: 12.5, color: Color(0xFF9AA0A8)),
-                ),
-              ),
-              Expanded(
-                child: plugins.isEmpty
-                    ? const Center(
-                        child: Text('还没有插件',
-                            style: TextStyle(
-                                fontSize: 13, color: Color(0xFF9AA0A8))),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        itemCount: plugins.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 8),
-                        itemBuilder: (_, i) {
-                          final p = plugins[i];
-                          return Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 12),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(14),
-                              border:
-                                  Border.all(color: const Color(0x0F000000)),
-                            ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(p.id,
-                                          style: const TextStyle(
-                                              fontSize: 14.5,
-                                              fontWeight: FontWeight.w500,
-                                              color: Color(0xFF11151B))),
-                                      const SizedBox(height: 3),
-                                      Text(p.sizeText,
-                                          style: const TextStyle(
-                                              fontSize: 12,
-                                              color: Color(0xFF9AA0A8))),
-                                    ],
-                                  ),
-                                ),
-                                GestureDetector(
-                                  onTap: () => _delete(p),
-                                  behavior: HitTestBehavior.opaque,
-                                  child: const Padding(
-                                    padding: EdgeInsets.all(6),
-                                    child: Icon(CupertinoIcons.trash,
-                                        size: 18, color: Color(0xFFC0392B)),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-              ),
-              if (_tip != null)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: SelectableText(_tip!,
-                      style: const TextStyle(
-                          fontSize: 12, color: Color(0xFF6E7580))),
-                ),
-              GestureDetector(
-                onTap: _busy ? null : _importByUrl,
-                child: Container(
-                  height: 50,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF2F6BFF),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Text(_busy ? '处理中…' : '从链接导入 .js',
-                      style: const TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white)),
-                ),
-              ),
-              const SizedBox(height: 8),
-              GestureDetector(
-                onTap: _busy ? null : _importByPaste,
-                child: Container(
-                  height: 50,
-                  margin: const EdgeInsets.only(bottom: 110),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: const Color(0x14000000)),
-                  ),
-                  child: const Text('粘贴代码导入',
-                      style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                          color: Color(0xFF11151B))),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _PlaceholderPage extends StatelessWidget {
-  const _PlaceholderPage({required this.title, required this.icon});
-
-  final String title;
-  final IconData icon;
+  Widget _card({required Widget child}) => Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0x0F000000)),
+        ),
+        child: child,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -907,11 +1286,11 @@ class _PlaceholderPage extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 4),
+          const Padding(
+            padding: EdgeInsets.only(left: 4),
             child: Text(
-              title,
-              style: const TextStyle(
+              '设置',
+              style: TextStyle(
                 fontSize: 30,
                 fontWeight: FontWeight.w700,
                 letterSpacing: -0.6,
@@ -920,20 +1299,209 @@ class _PlaceholderPage extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(icon, size: 34, color: const Color(0xFFC8CDD5)),
-                  const SizedBox(height: 12),
-                  const Text('还没有内容',
-                      style:
-                          TextStyle(fontSize: 13, color: Color(0xFF9AA0A8))),
-                ],
-              ),
+            child: ListView(
+              padding: const EdgeInsets.only(bottom: 120),
+              children: [
+                _sectionTitle('下载'),
+                _card(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('下载目录',
+                          style: TextStyle(
+                              fontSize: 13.5, color: Color(0xFF11151B))),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _dirCtl,
+                        style: const TextStyle(fontSize: 12.5),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: AppSettings.defaultDownloadDir,
+                          hintStyle: const TextStyle(fontSize: 12),
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 10),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '存储权限：$_perm',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _perm.startsWith('已授予')
+                                    ? const Color(0xFF2E9E6B)
+                                    : const Color(0xFFC0392B),
+                              ),
+                            ),
+                          ),
+                          GestureDetector(
+                            onTap: _requestPerm,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF2F4F8),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Text('授予权限',
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: Color(0xFF11151B))),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      GestureDetector(
+                        onTap: _saveDir,
+                        child: Container(
+                          height: 40,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF2F6BFF),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Text('保存下载目录',
+                              style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                _sectionTitle('音源'),
+                ValueListenableBuilder<List<PluginFile>>(
+                  valueListenable: pluginList,
+                  builder: (context, plugins, _) {
+                    return Column(
+                      children: [
+                        if (plugins.isEmpty)
+                          _card(
+                            child: const Text('还没有插件',
+                                style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: Color(0xFF9AA0A8))),
+                          )
+                        else
+                          _card(
+                            child: Column(
+                              children: [
+                                for (var i = 0; i < plugins.length; i++) ...[
+                                  if (i > 0)
+                                    const Divider(
+                                        height: 18,
+                                        color: Color(0x0F000000)),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(plugins[i].id,
+                                                style: const TextStyle(
+                                                    fontSize: 14,
+                                                    color:
+                                                        Color(0xFF11151B))),
+                                            const SizedBox(height: 2),
+                                            Text(plugins[i].sizeText,
+                                                style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                    color:
+                                                        Color(0xFF9AA0A8))),
+                                          ],
+                                        ),
+                                      ),
+                                      GestureDetector(
+                                        onTap: () => _delete(plugins[i]),
+                                        behavior: HitTestBehavior.opaque,
+                                        child: const Padding(
+                                          padding: EdgeInsets.all(6),
+                                          child: Icon(CupertinoIcons.trash,
+                                              size: 18,
+                                              color: Color(0xFFC0392B)),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        const SizedBox(height: 10),
+                        GestureDetector(
+                          onTap: _busy ? null : _importFile,
+                          child: Container(
+                            height: 48,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF2F6BFF),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(_busy ? '处理中…' : '从文件导入 .js',
+                                style: const TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.white)),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        GestureDetector(
+                          onTap: _busy ? null : _importByUrl,
+                          child: Container(
+                            height: 44,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border:
+                                  Border.all(color: const Color(0x14000000)),
+                            ),
+                            child: const Text('从链接导入 .js',
+                                style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: Color(0xFF11151B))),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        GestureDetector(
+                          onTap: _busy ? null : _importByPaste,
+                          child: Container(
+                            height: 44,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border:
+                                  Border.all(color: const Color(0x14000000)),
+                            ),
+                            child: const Text('粘贴代码导入',
+                                style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: Color(0xFF11151B))),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                if (_tip != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12, left: 4),
+                    child: SelectableText(_tip!,
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xFF6E7580))),
+                  ),
+              ],
             ),
           ),
-          const SizedBox(height: 100),
         ],
       ),
     );

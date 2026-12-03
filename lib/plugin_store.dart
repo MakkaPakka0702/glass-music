@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:file_selector/file_selector.dart' as fs;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 
@@ -40,6 +41,7 @@ class PluginStore {
     return out;
   }
 
+  /// 首次启动放一个演示源，方便验证链路
   static Future<void> seedDemoIfEmpty() async {
     final dir = await _dir();
     var has = false;
@@ -52,6 +54,31 @@ class PluginStore {
     if (has) return;
     final code = await rootBundle.loadString('assets/demo_plugin.js');
     await File('${dir.path}/演示源.js').writeAsString(code);
+  }
+
+  /// 从手机文件管理器选 .js
+  /// 不加类型过滤，避免某些文件管理器把 .js 识别成未知类型而变灰，选完再校验后缀
+  static Future<String?> importFile() async {
+    fs.XFile? picked;
+    try {
+      picked = await fs.openFile();
+    } catch (e) {
+      throw Exception('打开文件选择器失败：$e');
+    }
+    if (picked == null) return null;
+
+    final name = picked.name;
+    if (!name.toLowerCase().endsWith('.js')) {
+      throw Exception('请选 .js 文件（你选的是 $name）');
+    }
+
+    String code;
+    try {
+      code = await picked.readAsString();
+    } catch (e) {
+      throw Exception('读取文件内容失败：$e');
+    }
+    return saveCode(code, name);
   }
 
   /// 从网址下载 .js
