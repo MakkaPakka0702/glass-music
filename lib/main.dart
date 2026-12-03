@@ -107,7 +107,6 @@ class _HomePageState extends State<HomePage> {
               const _PluginsPage(),
             ],
           ),
-          // 隐藏的 JS 运行时，1x1 放在屏幕外，不占视觉空间
           const Positioned(
             left: -8,
             top: -8,
@@ -194,7 +193,7 @@ class _SearchPageState extends State<_SearchPage> {
     final plugins = pluginList.value;
     if (plugins.isEmpty) {
       setState(() {
-        _error = '还没有音源插件，去「设置」页导入一个 .js 文件';
+        _error = '还没有音源插件，去「设置」页添加一个 .js 音源';
         _searched = true;
       });
       return;
@@ -253,18 +252,14 @@ class _SearchPageState extends State<_SearchPage> {
         child: Container(
           height: 34,
           padding: const EdgeInsets.symmetric(horizontal: 12),
+          alignment: Alignment.centerLeft,
           decoration: BoxDecoration(
             color: const Color(0xFFFFF3E0),
             borderRadius: BorderRadius.circular(10),
           ),
-          child: const Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(CupertinoIcons.add, size: 14, color: Color(0xFFB26A00)),
-              SizedBox(width: 6),
-              Text('还没有音源，点这里导入 .js 插件',
-                  style: TextStyle(fontSize: 12, color: Color(0xFFB26A00))),
-            ],
+          child: const Text(
+            '还没有音源，点这里添加 .js 插件',
+            style: TextStyle(fontSize: 12, color: Color(0xFFB26A00)),
           ),
         ),
       );
@@ -340,7 +335,8 @@ class _SearchPageState extends State<_SearchPage> {
               const SizedBox(height: 6),
               SelectableText(
                 _error!,
-                style: const TextStyle(fontSize: 12, height: 1.5, color: Color(0xFF8B4B45)),
+                style: const TextStyle(
+                    fontSize: 12, height: 1.5, color: Color(0xFF8B4B45)),
               ),
             ],
           ),
@@ -443,10 +439,7 @@ class _SearchField extends StatelessWidget {
         border: Border.all(color: const Color(0x14000000)),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x0D000000),
-            blurRadius: 20,
-            offset: Offset(0, 6),
-          ),
+              color: Color(0x0D000000), blurRadius: 20, offset: Offset(0, 6)),
         ],
       ),
       child: Row(
@@ -585,10 +578,9 @@ class _ResultRow extends StatelessWidget {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w500,
-                    color: Color(0xFF11151B),
-                  ),
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w500,
+                      color: Color(0xFF11151B)),
                 ),
                 if (sub.isNotEmpty) ...[
                   const SizedBox(height: 3),
@@ -596,7 +588,8 @@ class _ResultRow extends StatelessWidget {
                     sub,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
+                    style:
+                        const TextStyle(fontSize: 12, color: Color(0xFF9AA0A8)),
                   ),
                 ],
               ],
@@ -619,11 +612,10 @@ class _ResultRow extends StatelessWidget {
                         child: Text(
                           q.toUpperCase(),
                           style: const TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 0.3,
-                            color: Color(0xFF6E7580),
-                          ),
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.3,
+                              color: Color(0xFF6E7580)),
                         ),
                       ))
                   .toList(),
@@ -636,7 +628,7 @@ class _ResultRow extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// 插件管理页
+// 音源管理页
 // ---------------------------------------------------------------------------
 
 class _PluginsPage extends StatefulWidget {
@@ -647,17 +639,108 @@ class _PluginsPage extends StatefulWidget {
 }
 
 class _PluginsPageState extends State<_PluginsPage> {
-  bool _busy = false;
   String? _tip;
+  bool _busy = false;
 
-  Future<void> _import() async {
+  Future<void> _importByUrl() async {
+    final controller = TextEditingController();
+    final url = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('从链接导入', style: TextStyle(fontSize: 16)),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: TextInputType.url,
+          maxLines: 3,
+          minLines: 1,
+          style: const TextStyle(fontSize: 13),
+          decoration: const InputDecoration(
+            hintText: 'https://raw.githubusercontent.com/.../plugin.js',
+            hintStyle: TextStyle(fontSize: 12),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('导入'),
+          ),
+        ],
+      ),
+    );
+    if (url == null || url.trim().isEmpty) return;
+
     setState(() => _busy = true);
     try {
-      final name = await PluginStore.import();
+      final name = await PluginStore.importFromUrl(url);
       await refreshPlugins();
-      if (mounted) {
-        setState(() => _tip = name == null ? '没有选择文件' : '已导入 $name');
-      }
+      if (mounted) setState(() => _tip = '已导入 $name');
+    } catch (e) {
+      if (mounted) setState(() => _tip = '导入失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _importByPaste() async {
+    final nameCtl = TextEditingController();
+    final codeCtl = TextEditingController();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('粘贴插件代码', style: TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtl,
+              style: const TextStyle(fontSize: 13),
+              decoration: const InputDecoration(
+                labelText: '名称',
+                hintText: '例如 我的音源',
+                hintStyle: TextStyle(fontSize: 12),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: codeCtl,
+              maxLines: 6,
+              minLines: 3,
+              style: const TextStyle(fontSize: 12),
+              decoration: const InputDecoration(
+                labelText: '插件代码',
+                hintText: 'module.exports = { ... }',
+                hintStyle: TextStyle(fontSize: 12),
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('导入'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    setState(() => _busy = true);
+    try {
+      final name =
+          await PluginStore.importFromText(codeCtl.text, nameCtl.text);
+      await refreshPlugins();
+      if (mounted) setState(() => _tip = '已导入 $name');
     } catch (e) {
       if (mounted) setState(() => _tip = '导入失败：$e');
     } finally {
@@ -684,9 +767,9 @@ class _PluginsPageState extends State<_PluginsPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Padding(
-                padding: EdgeInsets.only(left: 4, bottom: 4),
+                padding: EdgeInsets.only(left: 4),
                 child: Text(
-                  '音源插件',
+                  '音源',
                   style: TextStyle(
                     fontSize: 30,
                     fontWeight: FontWeight.w700,
@@ -696,7 +779,7 @@ class _PluginsPageState extends State<_PluginsPage> {
                 ),
               ),
               const Padding(
-                padding: EdgeInsets.only(left: 4, bottom: 14),
+                padding: EdgeInsets.only(left: 4, top: 4, bottom: 14),
                 child: Text(
                   '支持 MusicFree 格式的 .js 插件',
                   style: TextStyle(fontSize: 12.5, color: Color(0xFF9AA0A8)),
@@ -710,7 +793,7 @@ class _PluginsPageState extends State<_PluginsPage> {
                                 fontSize: 13, color: Color(0xFF9AA0A8))),
                       )
                     : ListView.separated(
-                        padding: const EdgeInsets.only(bottom: 120),
+                        padding: const EdgeInsets.only(bottom: 10),
                         itemCount: plugins.length,
                         separatorBuilder: (_, __) => const SizedBox(height: 8),
                         itemBuilder: (_, i) {
@@ -762,27 +845,43 @@ class _PluginsPageState extends State<_PluginsPage> {
               if (_tip != null)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(_tip!,
+                  child: SelectableText(_tip!,
                       style: const TextStyle(
                           fontSize: 12, color: Color(0xFF6E7580))),
                 ),
               GestureDetector(
-                onTap: _busy ? null : _import,
+                onTap: _busy ? null : _importByUrl,
                 child: Container(
                   height: 50,
-                  margin: const EdgeInsets.only(bottom: 110),
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: const Color(0xFF2F6BFF),
                     borderRadius: BorderRadius.circular(14),
                   ),
-                  child: Text(
-                    _busy ? '处理中…' : '导入 .js 插件文件',
-                    style: const TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white),
+                  child: Text(_busy ? '处理中…' : '从链接导入 .js',
+                      style: const TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white)),
+                ),
+              ),
+              const SizedBox(height: 8),
+              GestureDetector(
+                onTap: _busy ? null : _importByPaste,
+                child: Container(
+                  height: 50,
+                  margin: const EdgeInsets.only(bottom: 110),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0x14000000)),
                   ),
+                  child: const Text('粘贴代码导入',
+                      style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF11151B))),
                 ),
               ),
             ],

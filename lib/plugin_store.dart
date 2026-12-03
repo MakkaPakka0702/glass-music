@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 
@@ -19,9 +19,7 @@ class PluginStore {
   static Future<Directory> _dir() async {
     final docs = await getApplicationDocumentsDirectory();
     final dir = Directory('${docs.path}/plugins');
-    if (!dir.existsSync()) {
-      await dir.create(recursive: true);
-    }
+    if (!dir.existsSync()) await dir.create(recursive: true);
     return dir;
   }
 
@@ -42,7 +40,6 @@ class PluginStore {
     return out;
   }
 
-  /// 首次启动放一个演示源，方便验证链路
   static Future<void> seedDemoIfEmpty() async {
     final dir = await _dir();
     var has = false;
@@ -57,26 +54,67 @@ class PluginStore {
     await File('${dir.path}/演示源.js').writeAsString(code);
   }
 
-  static Future<String?> import() async {
-    final picked = await FilePicker.platform.pickFiles(withData: true);
-    if (picked == null || picked.files.isEmpty) return null;
+  /// 从网址下载 .js
+  static Future<String> importFromUrl(String input) async {
+    final url = input.trim();
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      throw Exception('链接要以 http:// 或 https:// 开头');
+    }
+    final uri = Uri.parse(url);
 
-    final f = picked.files.first;
-    var name = f.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-    if (name.isEmpty) name = 'plugin';
-    if (!name.toLowerCase().endsWith('.js')) name = '$name.js';
+    final res = await Dio().get<String>(
+      url,
+      options: Options(
+        responseType: ResponseType.plain,
+        followRedirects: true,
+        validateStatus: (_) => true,
+        receiveTimeout: const Duration(seconds: 30),
+        headers: {'User-Agent': 'Mozilla/5.0'},
+      ),
+    );
+
+    if ((res.statusCode ?? 0) >= 400) {
+      throw Exception('下载失败：HTTP ${res.statusCode}');
+    }
+
+    final code = (res.data ?? '').trim();
+    if (code.isEmpty) throw Exception('下载到的内容是空的');
+
+    return saveCode(code, _nameFromUrl(uri));
+  }
+
+  /// 直接粘贴源码导入
+  static Future<String> importFromText(String code, String name) async {
+    final src = code.trim();
+    if (!src.contains('module.exports') && !src.contains('exports.')) {
+      throw Exception('这段代码里没有 module.exports，不像 MusicFree 插件');
+    }
+    return saveCode(src, name.trim().isEmpty ? '自定义音源' : name.trim());
+  }
+
+  static Future<String> saveCode(String code, String rawName) async {
+    var name = rawName
+        .replaceAll(RegExp(r'[\\/:*?"<>|\s]'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .trim();
+    if (name.toLowerCase().endsWith('.js')) {
+      name = name.substring(0, name.length - 3);
+    }
+    if (name.isEmpty || name == '_') name = 'plugin';
 
     final dir = await _dir();
-    final target = File('${dir.path}/$name');
-
-    if (f.bytes != null) {
-      await target.writeAsBytes(f.bytes!);
-    } else if (f.path != null) {
-      await File(f.path!).copy(target.path);
-    } else {
-      return null;
-    }
+    await File('${dir.path}/$name.js').writeAsString(code);
     return name;
+  }
+
+  static String _nameFromUrl(Uri uri) {
+    final segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segs.isEmpty) return '音源';
+    var last = segs.last;
+    if (last.toLowerCase().endsWith('.js')) {
+      last = last.substring(0, last.length - 3);
+    }
+    return last.isEmpty ? '音源' : last;
   }
 
   static Future<void> delete(PluginFile p) async {
