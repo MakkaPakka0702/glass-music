@@ -9,6 +9,22 @@ class SearchEngine {
       'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) '
       'Chrome/126.0 Mobile Safari/537.36';
 
+  /// 目前能用 App 内置接口搜索的平台
+  static const Set<String> supported = {'tx', 'wy', 'kw', 'kg'};
+
+  static const Map<String, String> platformNames = {
+    'tx': 'QQ音乐',
+    'wy': '网易云音乐',
+    'kw': '酷我音乐',
+    'kg': '酷狗音乐',
+    'mg': '咪咕音乐',
+    'qs': '汽水音乐',
+    'bilibili': '哔哩哔哩',
+    'local': '本地音乐',
+  };
+
+  static String nameOf(String key) => platformNames[key] ?? key;
+
   static final Dio _dio = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 12),
     receiveTimeout: const Duration(seconds: 18),
@@ -28,27 +44,35 @@ class SearchEngine {
         return _wy(keyword, page);
       case 'kw':
         return _kw(keyword, page);
+      case 'kg':
+        return _kg(keyword, page);
     }
-    throw Exception('不支持的平台：$platform');
+
+    throw Exception(
+      '「${nameOf(platform)}」暂不支持搜索。\n\n'
+      '咪咕、汽水、哔哩哔哩等平台的搜索接口需要签名校验，App 无法直接调用。\n'
+      '当前可搜索：QQ音乐、网易云音乐、酷我音乐、酷狗音乐。',
+    );
   }
 
   // =================================================================== QQ 音乐
   static Future<List<Map<String, dynamic>>> _tx(String q, int page) async {
     final errors = <String>[];
 
-    // ① 接口一：musicu.fcg（目前最稳的官方搜索接口，POST）
     try {
       final res = await _dio.post<String>(
-        'https://u.y.qq.com/cgi-bin/musicu.fcg',
+        'https://u.y.qq.com/cgi-bin/musicu.fcg?format=json',
         data: jsonEncode({
+          'comm': {'ct': '19', 'cv': '1859', 'uin': '0'},
           'req_1': {
-            'method': 'DoSearchForQQMusicDesktop',
             'module': 'music.search.SearchCgiService',
+            'method': 'DoSearchForQQMusicDesktop',
             'param': {
               'num_per_page': 30,
               'page_num': page,
               'query': q,
               'search_type': 0,
+              'grp': 1,
             },
           },
         }),
@@ -65,19 +89,76 @@ class SearchEngine {
 
       final body = (res.data ?? '').trim();
       final json = _tryJson(body);
+
       if (json != null) {
-        final list = _dig(json, ['req_1', 'data', 'body', 'song', 'list']);
+        final list = _dig(json, ['req_1', 'data', 'body', 'song', 'list']) ??
+            _dig(json, ['req_1', 'data', 'body', 'item_song']);
         if (list is List && list.isNotEmpty) {
           final out = _txMap(list);
           if (out.isNotEmpty) return out;
         }
+        errors.add(
+            'musicu code=${_dig(json, ['req_1', 'code'])} ${_snippet(body)}');
+      } else {
+        errors.add('musicu HTTP ${res.statusCode} 响应 ${_snippet(body)}');
       }
-      errors.add('musicu HTTP ${res.statusCode} 响应 ${_snippet(body)}');
     } catch (e) {
       errors.add('musicu 异常：${_short(e)}');
     }
 
-    // ② 接口二：client_search_cp（老接口，部分网络环境仍可用）
+    try {
+      final res = await _dio.get<String>(
+        'https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg',
+        queryParameters: {
+          'key': q,
+          'format': 'json',
+          'inCharset': 'utf-8',
+          'outCharset': 'utf-8',
+          'utf8': '1',
+          'ct': '24',
+          'qqmusic_ver': '1298',
+          'platform': 'yqq.json',
+          'needNewCode': '0',
+        },
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {'User-Agent': _ua, 'Referer': 'https://y.qq.com/'},
+        ),
+      );
+
+      final body = (res.data ?? '').trim();
+      final json = _tryJson(body);
+
+      if (json != null) {
+        final items = _dig(json, ['data', 'song', 'itemlist']);
+        if (items is List && items.isNotEmpty) {
+          final out = <Map<String, dynamic>>[];
+          for (final e in items) {
+            if (e is! Map) continue;
+            final m = e.cast<String, dynamic>();
+            final mid = '${m['mid'] ?? ''}';
+            if (mid.isEmpty || mid == 'null') continue;
+            final title = '${m['name'] ?? '未知歌曲'}';
+            final singer = '${m['singer'] ?? '未知歌手'}';
+            out.add({
+              'title': title,
+              'name': title,
+              'artist': singer,
+              'singer': singer,
+              'album': '',
+              'songmid': mid,
+              'id': mid,
+              'platform': 'tx',
+            });
+          }
+          if (out.isNotEmpty) return out;
+        }
+      }
+      errors.add('smartbox HTTP ${res.statusCode} 响应 ${_snippet(body)}');
+    } catch (e) {
+      errors.add('smartbox 异常：${_short(e)}');
+    }
+
     try {
       final res = await _dio.get<String>(
         'https://c.y.qq.com/soso/fcgi-bin/client_search_cp',
@@ -96,10 +177,7 @@ class SearchEngine {
         },
         options: Options(
           responseType: ResponseType.plain,
-          headers: {
-            'User-Agent': _ua,
-            'Referer': 'https://y.qq.com/',
-          },
+          headers: {'User-Agent': _ua, 'Referer': 'https://y.qq.com/'},
         ),
       );
 
@@ -162,7 +240,6 @@ class SearchEngine {
   static Future<List<Map<String, dynamic>>> _wy(String q, int page) async {
     final errors = <String>[];
 
-    // ① weapi 风格的表单搜索（不需要登录）
     try {
       final res = await _dio.post<String>(
         'https://music.163.com/api/search/get/web',
@@ -198,7 +275,6 @@ class SearchEngine {
       errors.add('search/get 异常：${_short(e)}');
     }
 
-    // ② 备用接口
     try {
       final res = await _dio.get<String>(
         'https://music.163.com/api/search/get',
@@ -252,8 +328,9 @@ class SearchEngine {
       }
 
       final albumRaw = m['album'] ?? m['al'];
-      final album =
-          albumRaw is Map ? '${albumRaw['name'] ?? ''}' : '${m['albumName'] ?? ''}';
+      final album = albumRaw is Map
+          ? '${albumRaw['name'] ?? ''}'
+          : '${m['albumName'] ?? ''}';
 
       final title = '${m['name'] ?? '未知歌曲'}';
 
@@ -290,16 +367,11 @@ class SearchEngine {
         },
         options: Options(
           responseType: ResponseType.plain,
-          headers: {
-            'User-Agent': _ua,
-            'Referer': 'https://www.kuwo.cn/',
-          },
+          headers: {'User-Agent': _ua, 'Referer': 'https://www.kuwo.cn/'},
         ),
       );
 
       final body = (res.data ?? '').trim().replaceAll('&nbsp;', ' ');
-
-      // 酷我返回的是单引号 JSON，Dart 的 jsonDecode 不认，需要先转换
       final json = _tryJson(body) ?? _tryJson(_singleToDoubleQuotes(body));
 
       if (json != null) {
@@ -346,9 +418,78 @@ class SearchEngine {
     return out;
   }
 
+  // =================================================================== 酷狗
+  static Future<List<Map<String, dynamic>>> _kg(String q, int page) async {
+    final res = await _dio.get<String>(
+      'https://mobilecdn.kugou.com/api/v3/search/song',
+      queryParameters: {
+        'format': 'json',
+        'keyword': q,
+        'page': '$page',
+        'pagesize': '30',
+        'showtype': '1',
+      },
+      options: Options(
+        responseType: ResponseType.plain,
+        headers: {'User-Agent': _ua, 'Referer': 'https://www.kugou.com/'},
+      ),
+    );
+
+    final body = (res.data ?? '').trim();
+    final json = _tryJson(body);
+
+    if (json == null) {
+      throw Exception('酷狗搜索失败：HTTP ${res.statusCode} 响应 ${_snippet(body)}');
+    }
+
+    final info = _dig(json, ['data', 'info']);
+    if (info is! List || info.isEmpty) {
+      throw Exception('酷狗没有搜到结果');
+    }
+
+    final out = <Map<String, dynamic>>[];
+    for (final e in info) {
+      if (e is! Map) continue;
+      final m = e.cast<String, dynamic>();
+
+      final hash = '${m['hash'] ?? ''}';
+      if (hash.isEmpty) continue;
+
+      var title = '${m['songname'] ?? ''}'.trim();
+      var artist = '${m['singername'] ?? ''}'.trim();
+
+      final filename = '${m['filename'] ?? ''}'.trim();
+      if (title.isEmpty && filename.isNotEmpty) {
+        final parts = filename.split(' - ');
+        if (parts.length >= 2) {
+          artist = artist.isEmpty ? parts.first : artist;
+          title = parts.sublist(1).join(' - ');
+        } else {
+          title = filename;
+        }
+      }
+      if (title.isEmpty) continue;
+
+      out.add({
+        'title': title,
+        'name': title,
+        'artist': artist.isEmpty ? '未知歌手' : artist,
+        'singer': artist.isEmpty ? '未知歌手' : artist,
+        'album': '${m['album_name'] ?? ''}',
+        'hash': hash,
+        'songmid': hash,
+        'id': hash,
+        'album_id': '${m['album_id'] ?? ''}',
+        'platform': 'kg',
+      });
+    }
+
+    if (out.isEmpty) throw Exception('酷狗没有搜到有效结果');
+    return out;
+  }
+
   // ================================================================ 解析工具
 
-  /// 从深层嵌套里取第一个非空值
   static dynamic _dig(dynamic root, List<String> path) {
     dynamic cur = root;
     for (final key in path) {
@@ -362,21 +503,17 @@ class SearchEngine {
     return cur;
   }
 
-  /// 宽松 JSON 解析：去掉 BOM、JSONP 包裹，再尝试标准解析
   static Map<String, dynamic>? _tryJson(String raw) {
     var s = raw.trim();
     if (s.isEmpty) return null;
 
-    // 去 BOM
     if (s.codeUnitAt(0) == 0xFEFF) s = s.substring(1).trim();
 
-    // 去 JSONP 包裹：callback({...})
     final lparen = s.indexOf('(');
     if (lparen > 0 && s.endsWith(')')) {
       s = s.substring(lparen + 1, s.length - 1).trim();
     }
 
-    // 截取第一个 { 到最后一个 }
     final start = s.indexOf('{');
     final end = s.lastIndexOf('}');
     if (start < 0 || end <= start) return null;
@@ -389,7 +526,6 @@ class SearchEngine {
     return null;
   }
 
-  /// 把酷我那种单引号 JSON 转成标准 JSON
   static String _singleToDoubleQuotes(String s) {
     final sb = StringBuffer();
     var inSingle = false;
@@ -424,15 +560,14 @@ class SearchEngine {
     return sb.toString();
   }
 
-  /// 报错时显示的响应片段
   static String _snippet(String s) {
     final t = s.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (t.isEmpty) return '(空响应)';
-    return t.length > 100 ? '${t.substring(0, 100)}…' : t;
+    return t.length > 140 ? '${t.substring(0, 140)}…' : t;
   }
 
   static String _short(Object e) {
     final s = '$e';
-    return s.length > 120 ? s.substring(0, 120) : s;
+    return s.length > 140 ? s.substring(0, 140) : s;
   }
 }

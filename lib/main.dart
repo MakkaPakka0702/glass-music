@@ -19,13 +19,112 @@ final ValueNotifier<List<SourceRef>> sourceList =
 final ValueNotifier<SourceRef?> selectedSource =
     ValueNotifier<SourceRef?>(null);
 
+// ---------------------------------------------------------------------------
+// 音源检测
+// ---------------------------------------------------------------------------
+
+enum TestState { idle, testing, ok, fail }
+
+class SourceTest {
+  const SourceTest(this.state, [this.message]);
+  final TestState state;
+  final String? message;
+}
+
+final ValueNotifier<Map<String, SourceTest>> sourceTests =
+    ValueNotifier<Map<String, SourceTest>>(<String, SourceTest>{});
+
+String sourceKey(SourceRef r) => '${r.pluginId}|${r.platform}';
+
+String _shortError(String s) {
+  final t = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return t.length > 220 ? '${t.substring(0, 220)}…' : t;
+}
+
+/// 检测一个音源：先搜索，再尝试取直链（128k 最容易成功）
+Future<void> testSource(SourceRef ref) async {
+  final key = sourceKey(ref);
+
+  sourceTests.value = {
+    ...sourceTests.value,
+    key: const SourceTest(TestState.testing),
+  };
+
+  try {
+    if (ref.kind == 'error') {
+      throw Exception(ref.error ?? '该音源加载失败');
+    }
+
+    List<Map<String, dynamic>> items;
+
+    if (ref.isLx) {
+      items = await SearchEngine.search(ref.platform, '晴天', page: 1);
+    } else {
+      final res = await PluginHost.instance
+          .invoke(ref.pluginId, 'search', ['晴天', 1, 'music']);
+      final rawList = res is Map ? res['data'] : res;
+      items = <Map<String, dynamic>>[];
+      if (rawList is List) {
+        for (final e in rawList) {
+          if (e is Map) items.add(e.cast<String, dynamic>());
+        }
+      }
+    }
+
+    if (items.isEmpty) {
+      throw Exception('搜索「晴天」没有结果');
+    }
+
+    final quality = ref.qualities.contains('128k')
+        ? '128k'
+        : (ref.qualities.isEmpty ? '128k' : ref.qualities.last);
+
+    if (ref.isLx) {
+      final url = await PluginHost.instance.resolveLx(
+        pluginId: ref.pluginId,
+        platform: ref.platform,
+        quality: quality,
+        musicInfo: items.first,
+      );
+      if (url.isEmpty) throw Exception('取到空地址');
+    } else {
+      final src = await PluginHost.instance
+          .invoke(ref.pluginId, 'getMediaSource', [items.first, quality]);
+      String? url;
+      if (src is String) url = src;
+      if (src is Map) url = '${src['url'] ?? ''}';
+      if (url == null || url.isEmpty) throw Exception('没有取到下载地址');
+    }
+
+    sourceTests.value = {
+      ...sourceTests.value,
+      key: const SourceTest(TestState.ok, '可用 · 搜索与取流均正常'),
+    };
+  } catch (e) {
+    sourceTests.value = {
+      ...sourceTests.value,
+      key: SourceTest(TestState.fail, _shortError('$e')),
+    };
+  }
+}
+
+Future<void> testAllSources() async {
+  for (final r in sourceList.value) {
+    await testSource(r);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 载入音源
+// ---------------------------------------------------------------------------
+
 /// 读取插件清单 → 载入每个插件 → 展开成可选的音源列表
 Future<void> refreshSources() async {
   final files = await PluginStore.list();
   pluginList.value = files;
 
   final host = PluginHost.instance;
-  final refs = <SourceRef>[];
+  final raw = <Map<String, dynamic>>[];
 
   for (final f in files) {
     try {
@@ -40,35 +139,72 @@ Future<void> refreshSources() async {
         for (final s in srcs) {
           if (s is! Map) continue;
           final m = s.cast<String, dynamic>();
+          final key = '${m['key']}';
           final qs =
               ((m['qualitys'] as List?) ?? const []).map((e) => '$e').toList();
-          refs.add(SourceRef(
-            pluginId: f.id,
-            kind: 'lx',
-            platform: '${m['key']}',
-            label: '${m['name'] ?? m['key']}',
-            qualities: qs.isEmpty ? const ['128k', '320k'] : qs,
-          ));
+          raw.add({
+            'pluginId': f.id,
+            'kind': 'lx',
+            'platform': key,
+            'name': '${m['name'] ?? SearchEngine.nameOf(key)}',
+            'qs': qs.isEmpty ? const ['128k', '320k'] : qs,
+            'error': null,
+          });
         }
       } else {
-        refs.add(SourceRef(
-          pluginId: f.id,
-          kind: 'musicfree',
-          platform: '',
-          label: '${meta['platform'] ?? f.id}',
-          qualities: const ['128k', '320k', 'flac'],
-        ));
+        raw.add({
+          'pluginId': f.id,
+          'kind': 'musicfree',
+          'platform': '',
+          'name': '${meta['platform'] ?? f.id}',
+          'qs': const ['128k', '320k', 'flac'],
+          'error': null,
+        });
       }
     } catch (e) {
-      refs.add(SourceRef(
-        pluginId: f.id,
-        kind: 'error',
-        platform: '',
-        label: '${f.id}（加载失败）',
-        qualities: const [],
-        error: '$e',
-      ));
+      raw.add({
+        'pluginId': f.id,
+        'kind': 'error',
+        'platform': '',
+        'name': '${f.id}（加载失败）',
+        'qs': const <String>[],
+        'error': '$e',
+      });
     }
+  }
+
+  // 同一个平台出现多次时，在名字后面加上插件简称，避免混淆
+  final counts = <String, int>{};
+  for (final r in raw) {
+    final p = '${r['platform']}';
+    if (p.isEmpty) continue;
+    counts[p] = (counts[p] ?? 0) + 1;
+  }
+
+  String pluginShort(String id) {
+    var base = id;
+    final i = base.indexOf(RegExp(r'[Vv]\d'));
+    if (i > 0) base = base.substring(0, i);
+    base = base.trim();
+    if (base.isEmpty) return '源';
+    return base.length <= 4 ? base : base.substring(0, 4);
+  }
+
+  final refs = <SourceRef>[];
+  for (final r in raw) {
+    final platform = '${r['platform']}';
+    final name = '${r['name']}';
+    final dup = platform.isNotEmpty && (counts[platform] ?? 0) > 1;
+    final label = dup ? '$name·${pluginShort('${r['pluginId']}')}' : name;
+
+    refs.add(SourceRef(
+      pluginId: '${r['pluginId']}',
+      kind: '${r['kind']}',
+      platform: platform,
+      label: label,
+      qualities: (r['qs'] as List).map((e) => '$e').toList(),
+      error: r['error'] == null ? null : '${r['error']}',
+    ));
   }
 
   sourceList.value = refs;
@@ -77,6 +213,10 @@ Future<void> refreshSources() async {
     selectedSource.value = refs.isEmpty ? null : refs.first;
   }
 }
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -963,10 +1103,11 @@ class _TaskRow extends StatelessWidget {
           const SizedBox(height: 6),
           Text(
             statusText,
-            maxLines: 2,
+            maxLines: 3,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 11,
+              height: 1.4,
               color: failed ? const Color(0xFFC0392B) : const Color(0xFF9AA0A8),
             ),
           ),
@@ -1161,7 +1302,7 @@ class _FilesPageState extends State<_FilesPage> {
 }
 
 // ---------------------------------------------------------------------------
-// 设置页
+// 设置页（下载设置 + 音源管理 + 检测）
 // ---------------------------------------------------------------------------
 
 class _SettingsPage extends StatefulWidget {
@@ -1175,6 +1316,7 @@ class _SettingsPageState extends State<_SettingsPage> {
   late final TextEditingController _dirCtl;
   String _perm = '检查中…';
   bool _busy = false;
+  bool _testingAll = false;
   String? _tip;
 
   @override
@@ -1234,6 +1376,15 @@ class _SettingsPageState extends State<_SettingsPage> {
       if (mounted) setState(() => _tip = '失败：$e');
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _detectAll() async {
+    setState(() => _testingAll = true);
+    try {
+      await testAllSources();
+    } finally {
+      if (mounted) setState(() => _testingAll = false);
     }
   }
 
@@ -1328,10 +1479,13 @@ class _SettingsPageState extends State<_SettingsPage> {
     );
     if (ok != true) return;
 
+    final name = nameCtl.text;
+    final code = codeCtl.text;
+
     await _run(() async {
-      final name = await PluginStore.importFromText(codeCtl.text, nameCtl.text);
+      final saved = await PluginStore.importFromText(code, name);
       await refreshSources();
-      if (mounted) setState(() => _tip = '已导入 $name');
+      if (mounted) setState(() => _tip = '已导入 $saved');
     });
   }
 
@@ -1364,6 +1518,217 @@ class _SettingsPageState extends State<_SettingsPage> {
         child: child,
       );
 
+  Widget _downloadCard() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('下载目录',
+            style: TextStyle(fontSize: 13.5, color: Color(0xFF11151B))),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _dirCtl,
+          style: const TextStyle(fontSize: 12.5),
+          decoration: InputDecoration(
+            isDense: true,
+            hintText: AppSettings.defaultDownloadDir,
+            hintStyle: const TextStyle(fontSize: 12),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '存储权限：$_perm',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: _perm.startsWith('已授予')
+                      ? const Color(0xFF2E9E6B)
+                      : const Color(0xFFC0392B),
+                ),
+              ),
+            ),
+            GestureDetector(
+              onTap: _requestPerm,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF2F4F8),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text('授予权限',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF11151B))),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        GestureDetector(
+          onTap: _saveDir,
+          child: Container(
+            height: 40,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: const Color(0xFF2F6BFF),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Text('保存下载目录',
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _sourceRow(SourceRef r) {
+    final t = sourceTests.value[sourceKey(r)];
+    final state = t?.state ?? TestState.idle;
+
+    final (IconData icon, Color color) = switch (state) {
+      TestState.idle => (CupertinoIcons.circle, const Color(0xFFC8CDD5)),
+      TestState.testing => (CupertinoIcons.clock, const Color(0xFF9AA0A8)),
+      TestState.ok => (CupertinoIcons.checkmark_circle_fill, const Color(0xFF2E9E6B)),
+      TestState.fail => (CupertinoIcons.xmark_circle_fill, const Color(0xFFC0392B)),
+    };
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 16, color: color),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  r.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF11151B)),
+                ),
+              ),
+              if (state == TestState.testing)
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                GestureDetector(
+                  onTap: () => testSource(r),
+                  behavior: HitTestBehavior.opaque,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF2F4F8),
+                      borderRadius: BorderRadius.circular(7),
+                    ),
+                    child: const Text('检测',
+                        style: TextStyle(
+                            fontSize: 11.5, color: Color(0xFF5B6472))),
+                  ),
+                ),
+            ],
+          ),
+          if (t?.message != null && state != TestState.testing)
+            Padding(
+              padding: const EdgeInsets.only(left: 24, top: 4),
+              child: Text(
+                t!.message!,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, height: 1.4, color: color),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _pluginCard(PluginFile p) {
+    final refs = sourceList.value.where((r) => r.pluginId == p.id).toList();
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0x0F000000)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  p.id,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: Color(0xFF11151B)),
+                ),
+              ),
+              GestureDetector(
+                onTap: () => _delete(p),
+                behavior: HitTestBehavior.opaque,
+                child: const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Icon(CupertinoIcons.trash,
+                      size: 18, color: Color(0xFFC0392B)),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(p.sizeText,
+              style: const TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8))),
+          if (refs.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('未识别到可用音源',
+                  style: TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8))),
+            )
+          else
+            for (final r in refs) _sourceRow(r),
+        ],
+      ),
+    );
+  }
+
+  Widget _detectAllButton() {
+    return GestureDetector(
+      onTap: (_busy || _testingAll) ? null : _detectAll,
+      child: Container(
+        height: 42,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: const Color(0xFFF2F4F8),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          _testingAll ? '正在检测…' : '检测全部音源',
+          style: const TextStyle(fontSize: 13, color: Color(0xFF5B6472)),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final topInset = MediaQuery.paddingOf(context).top;
@@ -1386,223 +1751,103 @@ class _SettingsPageState extends State<_SettingsPage> {
             ),
           ),
           Expanded(
-            child: ListView(
-              padding: const EdgeInsets.only(bottom: 120),
-              children: [
-                _sectionTitle('下载'),
-                _card(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('下载目录',
-                          style: TextStyle(
-                              fontSize: 13.5, color: Color(0xFF11151B))),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: _dirCtl,
-                        style: const TextStyle(fontSize: 12.5),
-                        decoration: InputDecoration(
-                          isDense: true,
-                          hintText: AppSettings.defaultDownloadDir,
-                          hintStyle: const TextStyle(fontSize: 12),
-                          contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 10),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              '存储权限：$_perm',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: _perm.startsWith('已授予')
-                                    ? const Color(0xFF2E9E6B)
-                                    : const Color(0xFFC0392B),
+            child: ValueListenableBuilder<Map<String, SourceTest>>(
+              valueListenable: sourceTests,
+              builder: (context, tests, _) {
+                return ListView(
+                  padding: const EdgeInsets.only(bottom: 120),
+                  children: [
+                    _sectionTitle('下载'),
+                    _card(child: _downloadCard()),
+                    _sectionTitle('音源插件'),
+                    ValueListenableBuilder<List<PluginFile>>(
+                      valueListenable: pluginList,
+                      builder: (context, plugins, _) {
+                        return Column(
+                          children: [
+                            if (plugins.isEmpty)
+                              _card(
+                                child: const Text('还没有插件',
+                                    style: TextStyle(
+                                        fontSize: 12.5,
+                                        color: Color(0xFF9AA0A8))),
+                              )
+                            else ...[
+                              for (final p in plugins) _pluginCard(p),
+                              _detectAllButton(),
+                            ],
+                            const SizedBox(height: 10),
+                            GestureDetector(
+                              onTap: _busy ? null : _importFile,
+                              child: Container(
+                                height: 48,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF2F6BFF),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(_busy ? '处理中…' : '从文件导入 .js',
+                                    style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.white)),
                               ),
                             ),
-                          ),
-                          GestureDetector(
-                            onTap: _requestPerm,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 7),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFF2F4F8),
-                                borderRadius: BorderRadius.circular(8),
+                            const SizedBox(height: 8),
+                            GestureDetector(
+                              onTap: _busy ? null : _importByUrl,
+                              child: Container(
+                                height: 44,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                      color: const Color(0x14000000)),
+                                ),
+                                child: const Text('从链接导入 .js',
+                                    style: TextStyle(
+                                        fontSize: 13.5,
+                                        color: Color(0xFF11151B))),
                               ),
-                              child: const Text('授予权限',
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      color: Color(0xFF11151B))),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 8),
+                            GestureDetector(
+                              onTap: _busy ? null : _importByPaste,
+                              child: Container(
+                                height: 44,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                      color: const Color(0x14000000)),
+                                ),
+                                child: const Text('粘贴代码导入',
+                                    style: TextStyle(
+                                        fontSize: 13.5,
+                                        color: Color(0xFF11151B))),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                    if (_tip != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12, left: 4),
+                        child: SelectableText(_tip!,
+                            style: const TextStyle(
+                                fontSize: 12, color: Color(0xFF6E7580))),
                       ),
-                      const SizedBox(height: 10),
-                      GestureDetector(
-                        onTap: _saveDir,
-                        child: Container(
-                          height: 40,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF2F6BFF),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: const Text('保存下载目录',
-                              style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.white)),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                _sectionTitle('音源插件'),
-                ValueListenableBuilder<List<PluginFile>>(
-                  valueListenable: pluginList,
-                  builder: (context, plugins, _) {
-                    return Column(
-                      children: [
-                        if (plugins.isEmpty)
-                          _card(
-                            child: const Text('还没有插件',
-                                style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: Color(0xFF9AA0A8))),
-                          )
-                        else
-                          _card(
-                            child: Column(
-                              children: [
-                                for (var i = 0; i < plugins.length; i++) ...[
-                                  if (i > 0)
-                                    const Divider(
-                                        height: 18, color: Color(0x0F000000)),
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(plugins[i].id,
-                                                style: const TextStyle(
-                                                    fontSize: 14,
-                                                    color:
-                                                        Color(0xFF11151B))),
-                                            const SizedBox(height: 2),
-                                            Text(
-                                              _describe(plugins[i].id),
-                                              style: const TextStyle(
-                                                  fontSize: 11.5,
-                                                  color: Color(0xFF9AA0A8)),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      GestureDetector(
-                                        onTap: () => _delete(plugins[i]),
-                                        behavior: HitTestBehavior.opaque,
-                                        child: const Padding(
-                                          padding: EdgeInsets.all(6),
-                                          child: Icon(CupertinoIcons.trash,
-                                              size: 18,
-                                              color: Color(0xFFC0392B)),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        const SizedBox(height: 10),
-                        GestureDetector(
-                          onTap: _busy ? null : _importFile,
-                          child: Container(
-                            height: 48,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF2F6BFF),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(_busy ? '处理中…' : '从文件导入 .js',
-                                style: const TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w600,
-                                    color: Colors.white)),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        GestureDetector(
-                          onTap: _busy ? null : _importByUrl,
-                          child: Container(
-                            height: 44,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(12),
-                              border:
-                                  Border.all(color: const Color(0x14000000)),
-                            ),
-                            child: const Text('从链接导入 .js',
-                                style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: Color(0xFF11151B))),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        GestureDetector(
-                          onTap: _busy ? null : _importByPaste,
-                          child: Container(
-                            height: 44,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(12),
-                              border:
-                                  Border.all(color: const Color(0x14000000)),
-                            ),
-                            child: const Text('粘贴代码导入',
-                                style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: Color(0xFF11151B))),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-                if (_tip != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12, left: 4),
-                    child: SelectableText(_tip!,
-                        style: const TextStyle(
-                            fontSize: 12, color: Color(0xFF6E7580))),
-                  ),
-              ],
+                  ],
+                );
+              },
             ),
           ),
         ],
       ),
     );
-  }
-
-  /// 显示这个插件贡献了哪些音源
-  String _describe(String pluginId) {
-    final refs = sourceList.value.where((r) => r.pluginId == pluginId).toList();
-    if (refs.isEmpty) return '未识别到可用音源';
-    if (refs.first.kind == 'error') return refs.first.error ?? '加载失败';
-    if (refs.first.isLx) {
-      return '洛雪源 · 提供 ${refs.map((e) => e.label).join('、')}';
-    }
-    return 'MusicFree 插件';
   }
 }
 
