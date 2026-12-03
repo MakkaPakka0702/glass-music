@@ -1,7 +1,8 @@
-// 演示用音源（MusicFree 插件格式），用来验证 JS 运行时 + 网络桥接
+// 演示用音源（MusicFree 插件格式）
+// 作用：验证 JS 运行时 + 网络桥接 + 下载链路是否正常
 module.exports = {
   platform: '演示源',
-  version: '0.1.0',
+  version: '0.2.0',
   supportedSearchType: ['music'],
 
   async search(query, page, type) {
@@ -36,7 +37,8 @@ module.exports = {
     return { isEnd: true, data: data };
   },
 
+  // 返回一个公开的示例音频，用来验证下载进度和文件写入
   async getMediaSource(item, quality) {
-    return '';
+    return 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
   }
 };
