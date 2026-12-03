@@ -7,6 +7,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'downloader.dart';
+import 'lossless_check.dart';
 import 'plugin_host.dart';
 import 'plugin_store.dart';
 import 'search_engine.dart';
@@ -18,6 +19,9 @@ final ValueNotifier<List<SourceRef>> sourceList =
     ValueNotifier<List<SourceRef>>(const <SourceRef>[]);
 final ValueNotifier<SourceRef?> selectedSource =
     ValueNotifier<SourceRef?>(null);
+
+/// 是否在搜索页隐藏「检测为不可用」的平台
+final ValueNotifier<bool> hideFailedSources = ValueNotifier<bool>(true);
 
 // ---------------------------------------------------------------------------
 // 音源检测
@@ -41,7 +45,49 @@ String _shortError(String s) {
   return t.length > 220 ? '${t.substring(0, 220)}…' : t;
 }
 
-/// 检测一个音源：先搜索，再尝试取直链（128k 最容易成功）
+/// 搜索页实际显示的源：隐藏检测失败的平台
+List<SourceRef> visibleSources() {
+  final all = sourceList.value;
+  if (!hideFailedSources.value) return all;
+
+  final tests = sourceTests.value;
+  if (tests.isEmpty) return all;
+
+  final visible = all.where((r) {
+    final t = tests[sourceKey(r)];
+    return t == null || t.state != TestState.fail;
+  }).toList();
+
+  // 如果全被判为不可用，仍然显示全部，避免搜索页变空白
+  return visible.isEmpty ? all : visible;
+}
+
+/// 探测网易云官方免费直链是否真有音频
+Future<bool> _probeFallback(String songId) async {
+  final client = HttpClient();
+  try {
+    final req = await client.getUrl(Uri.parse(
+      'https://music.163.com/song/media/outer/url?id=$songId.mp3',
+    ));
+    req.headers.set('Range', 'bytes=0-2047');
+    req.headers.set('Referer', 'https://music.163.com/');
+    final res = await req.close();
+    if (res.statusCode >= 400) return false;
+
+    var got = 0;
+    await for (final chunk in res) {
+      got += chunk.length;
+      if (got > 2048) break;
+    }
+    return got > 512;
+  } catch (_) {
+    return false;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// 检测一个音源：搜索 → 请求最高档 → 读真实字节确认实际音质
 Future<void> testSource(SourceRef ref) async {
   final key = sourceKey(ref);
 
@@ -71,34 +117,84 @@ Future<void> testSource(SourceRef ref) async {
       }
     }
 
-    if (items.isEmpty) {
-      throw Exception('搜索「晴天」没有结果');
-    }
+    if (items.isEmpty) throw Exception('搜索「晴天」没有结果');
 
-    final quality = ref.qualities.contains('128k')
-        ? '128k'
-        : (ref.qualities.isEmpty ? '128k' : ref.qualities.last);
+    final first = items.first;
+
+    // 用声明里最高的一档去要 —— 插件会自行降级，
+    // 返回的字节才代表它真正能给的最高音质
+    const ladder = [
+      'atmos',
+      'hires',
+      'flac24bit',
+      'flac',
+      '320k',
+      '192k',
+      '128k'
+    ];
+    final declared = ladder.where(ref.qualities.contains).toList();
+    final askQuality = declared.isEmpty ? '128k' : declared.first;
+
+    String? url;
+    String? pluginError;
 
     if (ref.isLx) {
-      final url = await PluginHost.instance.resolveLx(
-        pluginId: ref.pluginId,
-        platform: ref.platform,
-        quality: quality,
-        musicInfo: items.first,
-      );
-      if (url.isEmpty) throw Exception('取到空地址');
+      try {
+        url = await PluginHost.instance.resolveLx(
+          pluginId: ref.pluginId,
+          platform: ref.platform,
+          quality: askQuality,
+          musicInfo: first,
+        );
+        if (url.isEmpty) throw Exception('取到空地址');
+      } catch (e) {
+        pluginError = '$e';
+      }
     } else {
-      final src = await PluginHost.instance
-          .invoke(ref.pluginId, 'getMediaSource', [items.first, quality]);
-      String? url;
-      if (src is String) url = src;
-      if (src is Map) url = '${src['url'] ?? ''}';
-      if (url == null || url.isEmpty) throw Exception('没有取到下载地址');
+      try {
+        final src = await PluginHost.instance
+            .invoke(ref.pluginId, 'getMediaSource', [first, askQuality]);
+        if (src is String) url = src;
+        if (src is Map) url = '${src['url'] ?? ''}';
+        if (url == null || url.isEmpty) throw Exception('没有取到下载地址');
+      } catch (e) {
+        pluginError = '$e';
+      }
+    }
+
+    // 插件失败时，网易云还有官方兜底
+    if (url == null || url.isEmpty) {
+      if (ref.platform == 'wy') {
+        final id = '${first['id'] ?? first['songmid'] ?? ''}';
+        if (id.isNotEmpty && await _probeFallback(id)) {
+          sourceTests.value = {
+            ...sourceTests.value,
+            key: SourceTest(
+              TestState.ok,
+              '可用（仅 mp3 兜底）\n插件后端失败：${_shortError(pluginError ?? '')}',
+            ),
+          };
+          return;
+        }
+      }
+      throw Exception(pluginError ?? '没有取到下载地址');
+    }
+
+    // 读真实字节，确认它到底给了什么
+    final probe = await LosslessChecker.probeUrl(url);
+
+    String msg;
+    if (probe.isLossless) {
+      msg = '可用 · 实际 ${probe.specText}';
+    } else if (probe.isLossy) {
+      msg = '可用，但已降级\n请求 $askQuality，实际 ${probe.specText}';
+    } else {
+      msg = '可用 · 实际 ${probe.specText}\n${probe.detail}';
     }
 
     sourceTests.value = {
       ...sourceTests.value,
-      key: const SourceTest(TestState.ok, '可用 · 搜索与取流均正常'),
+      key: SourceTest(TestState.ok, msg),
     };
   } catch (e) {
     sourceTests.value = {
@@ -173,7 +269,7 @@ Future<void> refreshSources() async {
     }
   }
 
-  // 同一个平台出现多次时，在名字后面加上插件简称，避免混淆
+  // 同一平台出现多次时，名字后面加插件简称，避免混淆
   final counts = <String, int>{};
   for (final r in raw) {
     final p = '${r['platform']}';
@@ -208,6 +304,15 @@ Future<void> refreshSources() async {
   }
 
   sourceList.value = refs;
+
+  // 清理已不存在音源的检测结果
+  final keys = refs.map(sourceKey).toSet();
+  final kept = <String, SourceTest>{};
+  sourceTests.value.forEach((k, v) {
+    if (keys.contains(k)) kept[k] = v;
+  });
+  sourceTests.value = kept;
+
   final cur = selectedSource.value;
   if (cur == null || !refs.contains(cur)) {
     selectedSource.value = refs.isEmpty ? null : refs.first;
@@ -371,23 +476,32 @@ class _SearchPageState extends State<_SearchPage> {
     });
     sourceList.addListener(_onChanged);
     selectedSource.addListener(_onChanged);
+    sourceTests.addListener(_onChanged);
+    hideFailedSources.addListener(_onChanged);
   }
 
   void _onChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final vis = visibleSources();
+    final cur = selectedSource.value;
+    if (vis.isNotEmpty && (cur == null || !vis.contains(cur))) {
+      selectedSource.value = vis.first;
+    }
+    setState(() {});
   }
 
   @override
   void dispose() {
     sourceList.removeListener(_onChanged);
     selectedSource.removeListener(_onChanged);
+    sourceTests.removeListener(_onChanged);
+    hideFailedSources.removeListener(_onChanged);
     _controller.dispose();
     _focus.dispose();
     super.dispose();
   }
 
-  Future<List<Map<String, dynamic>>> _doSearch(
-      SourceRef ref, String q) async {
+  Future<List<Map<String, dynamic>>> _doSearch(SourceRef ref, String q) async {
     if (ref.kind == 'error') {
       throw Exception(ref.error ?? '该音源加载失败');
     }
@@ -422,14 +536,16 @@ class _SearchPageState extends State<_SearchPage> {
     final q = _controller.text.trim();
     if (q.isEmpty) return;
 
-    final ref = selectedSource.value;
-    if (ref == null) {
+    final vis = visibleSources();
+    if (vis.isEmpty) {
       setState(() {
-        _error = '还没有音源，去「设置」页导入 .js 插件';
+        _error = '还没有可用音源，去「设置」页导入 .js 插件并检测';
         _searched = true;
       });
       return;
     }
+
+    final ref = selectedSource.value ?? vis.first;
 
     setState(() {
       _loading = true;
@@ -554,9 +670,9 @@ class _SearchPageState extends State<_SearchPage> {
   }
 
   Widget _sourceChips() {
-    final refs = sourceList.value;
+    final refs = visibleSources();
 
-    if (refs.isEmpty) {
+    if (sourceList.value.isEmpty) {
       return GestureDetector(
         onTap: widget.onOpenSettings,
         behavior: HitTestBehavior.opaque,
@@ -1118,7 +1234,7 @@ class _TaskRow extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// 文件页
+// 文件页（含真假无损检测 + 删除）
 // ---------------------------------------------------------------------------
 
 class _FilesPage extends StatefulWidget {
@@ -1130,6 +1246,8 @@ class _FilesPage extends StatefulWidget {
 
 class _FilesPageState extends State<_FilesPage> {
   List<File> _files = [];
+  final Map<String, LosslessResult> _results = {};
+  final Set<String> _checking = {};
   bool _busy = false;
   String? _error;
 
@@ -1157,7 +1275,7 @@ class _FilesPageState extends State<_FilesPage> {
       }
       final out = <File>[];
       await for (final e in dir.list()) {
-        if (e is File) out.add(e);
+        if (e is File && !e.path.endsWith('.part')) out.add(e);
       }
       out.sort((a, b) => b.path.compareTo(a.path));
       if (!mounted) return;
@@ -1177,10 +1295,186 @@ class _FilesPageState extends State<_FilesPage> {
     }
   }
 
+  Future<void> _check(File f) async {
+    setState(() => _checking.add(f.path));
+    try {
+      final r = await LosslessChecker.check(f);
+      if (!mounted) return;
+      setState(() => _results[f.path] = r);
+    } finally {
+      if (mounted) setState(() => _checking.remove(f.path));
+    }
+  }
+
+  Future<void> _checkAll() async {
+    for (final f in _files) {
+      if (!mounted) return;
+      await _check(f);
+    }
+  }
+
+  Future<void> _delete(File f) async {
+    final name = f.uri.pathSegments.last;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除文件', style: TextStyle(fontSize: 16)),
+        content: Text(name,
+            style: const TextStyle(fontSize: 13, color: Color(0xFF5B6472))),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child:
+                const Text('删除', style: TextStyle(color: Color(0xFFC0392B))),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    try {
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+
+    if (!mounted) return;
+    setState(() => _results.remove(f.path));
+    await _load();
+  }
+
   String _sizeText(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  }
+
+  Color _verdictColor(LosslessResult r) => switch (r.verdict) {
+        LosslessVerdict.genuine => const Color(0xFF2E9E6B),
+        LosslessVerdict.fake => const Color(0xFFC0392B),
+        LosslessVerdict.suspicious => const Color(0xFFB26A00),
+        LosslessVerdict.lossy => const Color(0xFF6E7580),
+        LosslessVerdict.unknown => const Color(0xFF9AA0A8),
+      };
+
+  Widget _fileCard(File f) {
+    final name = f.uri.pathSegments.last;
+    final size = f.lengthSync();
+    final result = _results[f.path];
+    final checking = _checking.contains(f.path);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0x0F000000)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style:
+                      const TextStyle(fontSize: 13.5, color: Color(0xFF11151B)),
+                ),
+              ),
+              GestureDetector(
+                onTap: () => _delete(f),
+                behavior: HitTestBehavior.opaque,
+                child: const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Icon(CupertinoIcons.trash,
+                      size: 17, color: Color(0xFFC0392B)),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(_sizeText(size),
+              style: const TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8))),
+          const SizedBox(height: 8),
+          if (checking)
+            const Row(
+              children: [
+                SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                SizedBox(width: 8),
+                Text('正在校验…',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8))),
+              ],
+            )
+          else if (result == null)
+            GestureDetector(
+              onTap: () => _check(f),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF2F4F8),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text('检测是否真无损',
+                    style:
+                        TextStyle(fontSize: 11.5, color: Color(0xFF5B6472))),
+              ),
+            )
+          else
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _verdictColor(result).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        result.verdict.text,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: _verdictColor(result),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        result.specText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 11.5, color: Color(0xFF5B6472)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  result.detail,
+                  style: TextStyle(
+                      fontSize: 11, height: 1.4, color: _verdictColor(result)),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -1207,6 +1501,15 @@ class _FilesPageState extends State<_FilesPage> {
                 ),
               ),
               const Spacer(),
+              GestureDetector(
+                onTap: _busy || _files.isEmpty ? null : _checkAll,
+                child: const Padding(
+                  padding: EdgeInsets.only(top: 12, right: 10),
+                  child: Text('全部检测',
+                      style: TextStyle(
+                          fontSize: 12.5, color: Color(0xFF6E7580))),
+                ),
+              ),
               GestureDetector(
                 onTap: _busy ? null : _load,
                 child: const Padding(
@@ -1257,42 +1560,10 @@ class _FilesPageState extends State<_FilesPage> {
                                       color: Color(0xFF9AA0A8))),
                             ),
                           )
-                        : ListView.separated(
+                        : ListView.builder(
                             padding: const EdgeInsets.only(bottom: 120),
                             itemCount: _files.length,
-                            separatorBuilder: (_, __) =>
-                                const SizedBox(height: 8),
-                            itemBuilder: (_, i) {
-                              final f = _files[i];
-                              final name = f.uri.pathSegments.last;
-                              final size = f.lengthSync();
-                              return Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 16, vertical: 12),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(
-                                      color: const Color(0x0F000000)),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                            fontSize: 14,
-                                            color: Color(0xFF11151B))),
-                                    const SizedBox(height: 3),
-                                    Text(_sizeText(size),
-                                        style: const TextStyle(
-                                            fontSize: 12,
-                                            color: Color(0xFF9AA0A8))),
-                                  ],
-                                ),
-                              );
-                            },
+                            itemBuilder: (_, i) => _fileCard(_files[i]),
                           ),
           ),
         ],
@@ -1302,7 +1573,7 @@ class _FilesPageState extends State<_FilesPage> {
 }
 
 // ---------------------------------------------------------------------------
-// 设置页（下载设置 + 音源管理 + 检测）
+// 设置页
 // ---------------------------------------------------------------------------
 
 class _SettingsPage extends StatefulWidget {
@@ -1589,6 +1860,33 @@ class _SettingsPageState extends State<_SettingsPage> {
     );
   }
 
+  Widget _hideFailedRow() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Row(
+        children: [
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('隐藏不可用平台',
+                    style: TextStyle(fontSize: 13, color: Color(0xFF11151B))),
+                SizedBox(height: 2),
+                Text('关闭后，检测失败的平台在搜索页也会显示',
+                    style: TextStyle(fontSize: 11, color: Color(0xFF9AA0A8))),
+              ],
+            ),
+          ),
+          CupertinoSwitch(
+            value: hideFailedSources.value,
+            activeColor: const Color(0xFF2F6BFF),
+            onChanged: (v) => setState(() => hideFailedSources.value = v),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _sourceRow(SourceRef r) {
     final t = sourceTests.value[sourceKey(r)];
     final state = t?.state ?? TestState.idle;
@@ -1596,12 +1894,15 @@ class _SettingsPageState extends State<_SettingsPage> {
     final (IconData icon, Color color) = switch (state) {
       TestState.idle => (CupertinoIcons.circle, const Color(0xFFC8CDD5)),
       TestState.testing => (CupertinoIcons.clock, const Color(0xFF9AA0A8)),
-      TestState.ok => (CupertinoIcons.checkmark_circle_fill, const Color(0xFF2E9E6B)),
+      TestState.ok => (
+          CupertinoIcons.checkmark_circle_fill,
+          const Color(0xFF2E9E6B)
+        ),
       TestState.fail => (CupertinoIcons.xmark_circle_fill, const Color(0xFFC0392B)),
     };
 
     return Padding(
-      padding: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.only(top: 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1614,7 +1915,8 @@ class _SettingsPageState extends State<_SettingsPage> {
                   r.label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, color: Color(0xFF11151B)),
+                  style:
+                      const TextStyle(fontSize: 13, color: Color(0xFF11151B)),
                 ),
               ),
               if (state == TestState.testing)
@@ -1628,8 +1930,8 @@ class _SettingsPageState extends State<_SettingsPage> {
                   onTap: () => testSource(r),
                   behavior: HitTestBehavior.opaque,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 5),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
                       color: const Color(0xFFF2F4F8),
                       borderRadius: BorderRadius.circular(7),
@@ -1646,8 +1948,6 @@ class _SettingsPageState extends State<_SettingsPage> {
               padding: const EdgeInsets.only(left: 24, top: 4),
               child: Text(
                 t!.message!,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 11, height: 1.4, color: color),
               ),
             ),
@@ -1776,6 +2076,8 @@ class _SettingsPageState extends State<_SettingsPage> {
                               for (final p in plugins) _pluginCard(p),
                               _detectAllButton(),
                             ],
+                            const SizedBox(height: 8),
+                            _card(child: _hideFailedRow()),
                             const SizedBox(height: 10),
                             GestureDetector(
                               onTap: _busy ? null : _importFile,

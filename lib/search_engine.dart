@@ -217,8 +217,9 @@ class SearchEngine {
       }
 
       final albumRaw = m['album'];
-      final album =
-          albumRaw is Map ? '${albumRaw['name'] ?? albumRaw['title'] ?? ''}' : '';
+      final album = albumRaw is Map
+          ? '${albumRaw['name'] ?? albumRaw['title'] ?? ''}'
+          : '';
 
       final title = '${m['name'] ?? m['title'] ?? '未知歌曲'}';
 
@@ -526,6 +527,7 @@ class SearchEngine {
     return null;
   }
 
+  /// 把酷我那种单引号 JSON 转成标准 JSON（正确处理 \' 与 \" 转义）
   static String _singleToDoubleQuotes(String s) {
     final sb = StringBuffer();
     var inSingle = false;
@@ -533,14 +535,29 @@ class SearchEngine {
 
     for (var i = 0; i < s.length; i++) {
       final c = s[i];
-      if (inSingle) {
-        if (escaped) {
-          sb.write(c);
-          escaped = false;
+
+      if (escaped) {
+        if (c == "'") {
+          sb.write("'");
+        } else if (c == '"') {
+          sb.write(r'\"');
         } else if (c == r'\') {
           sb.write(r'\\');
-          escaped = true;
-        } else if (c == '"') {
+        } else {
+          sb.write(r'\');
+          sb.write(c);
+        }
+        escaped = false;
+        continue;
+      }
+
+      if (c == r'\') {
+        escaped = true;
+        continue;
+      }
+
+      if (inSingle) {
+        if (c == '"') {
           sb.write(r'\"');
         } else if (c == "'") {
           sb.write('"');
