@@ -1,7 +1,7 @@
 name: glass_music
 description: 自用音乐下载器
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -11,6 +11,10 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.8
   liquid_glass_widgets: ^1.17.3
+  flutter_inappwebview: ^6.1.0
+  file_picker: ^8.1.0
+  path_provider: ^2.1.0
+  dio: ^5.4.0
 
 dev_dependencies:
   flutter_test:
@@ -18,3 +22,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/
