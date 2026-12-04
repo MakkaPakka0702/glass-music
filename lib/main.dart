@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
@@ -24,6 +25,9 @@ final ValueNotifier<SourceRef?> selectedSource =
 /// 是否在搜索页隐藏「检测为不可用」的平台
 final ValueNotifier<bool> hideFailedSources = ValueNotifier<bool>(true);
 
+/// 是否有检测正在进行（用于显示转载提示）
+final ValueNotifier<bool> sourceTesting = ValueNotifier<bool>(false);
+
 // ---------------------------------------------------------------------------
 // 音源检测
 // ---------------------------------------------------------------------------
@@ -31,9 +35,13 @@ final ValueNotifier<bool> hideFailedSources = ValueNotifier<bool>(true);
 enum TestState { idle, testing, ok, fail }
 
 class SourceTest {
-  const SourceTest(this.state, [this.message]);
+  const SourceTest(this.state, [this.message, this.chip]);
+
   final TestState state;
   final String? message;
+
+  /// 搜索页芯片上的短标签，如「FLAC」「仅MP3」
+  final String? chip;
 }
 
 final ValueNotifier<Map<String, SourceTest>> sourceTests =
@@ -46,7 +54,23 @@ String _shortError(String s) {
   return t.length > 220 ? '${t.substring(0, 220)}…' : t;
 }
 
-/// 搜索页实际显示的源：隐藏检测失败的平台
+/// 根据探测结果给出芯片短标签
+String _chipOf(LosslessResult r) {
+  switch (r.verdict) {
+    case LosslessVerdict.genuine:
+      return r.container == 'FLAC Hi-Res' ? 'Hi-Res' : r.container;
+    case LosslessVerdict.fake:
+      return '假无损';
+    case LosslessVerdict.suspicious:
+      return '可疑';
+    case LosslessVerdict.lossy:
+      return r.container == 'MP3' ? '仅MP3' : '有损';
+    case LosslessVerdict.unknown:
+      return '可用';
+  }
+}
+
+/// 搜索结果里实际显示的源：隐藏检测失败的平台
 List<SourceRef> visibleSources() {
   final all = sourceList.value;
   if (!hideFailedSources.value) return all;
@@ -173,6 +197,7 @@ Future<void> testSource(SourceRef ref) async {
             key: SourceTest(
               TestState.ok,
               '可用（仅 mp3 兜底）\n插件后端失败：${_shortError(pluginError ?? '')}',
+              '仅MP3',
             ),
           };
           return;
@@ -183,6 +208,7 @@ Future<void> testSource(SourceRef ref) async {
 
     // 读真实字节，确认它到底给了什么
     final probe = await LosslessChecker.probeUrl(url);
+    final chip = _chipOf(probe);
 
     String msg;
     if (probe.isLossless) {
@@ -195,7 +221,7 @@ Future<void> testSource(SourceRef ref) async {
 
     sourceTests.value = {
       ...sourceTests.value,
-      key: SourceTest(TestState.ok, msg),
+      key: SourceTest(TestState.ok, msg, chip),
     };
   } catch (e) {
     sourceTests.value = {
@@ -206,8 +232,14 @@ Future<void> testSource(SourceRef ref) async {
 }
 
 Future<void> testAllSources() async {
-  for (final r in sourceList.value) {
-    await testSource(r);
+  if (sourceTesting.value) return;
+  sourceTesting.value = true;
+  try {
+    for (final r in sourceList.value) {
+      await testSource(r);
+    }
+  } finally {
+    sourceTesting.value = false;
   }
 }
 
@@ -269,7 +301,7 @@ Future<void> refreshSources() async {
     }
   }
 
-  // 同一平台出现多次时，名字后面加插件简称
+  // 同一平台出现多次时，名字后面加插件简称，避免混淆
   final counts = <String, int>{};
   for (final r in raw) {
     final p = '${r['platform']}';
@@ -305,6 +337,7 @@ Future<void> refreshSources() async {
 
   sourceList.value = refs;
 
+  // 清理已不存在音源的检测结果
   final keys = refs.map(sourceKey).toSet();
   final kept = <String, SourceTest>{};
   sourceTests.value.forEach((k, v) {
@@ -383,7 +416,11 @@ class _HomePageState extends State<HomePage> {
     try {
       await PluginStore.seedDemoIfEmpty();
       await refreshSources();
-    } catch (_) {}
+    } catch (_) {
+      return;
+    }
+    // 启动后自动检测一遍，后台进行，不阻塞界面
+    unawaited(testAllSources());
   }
 
   @override
@@ -463,6 +500,7 @@ class _SearchPageState extends State<_SearchPage> {
   bool _hasText = false;
   bool _loading = false;
   bool _searched = false;
+  bool _sourcesExpanded = false;
   String? _error;
   List<Map<String, dynamic>> _results = [];
 
@@ -477,6 +515,7 @@ class _SearchPageState extends State<_SearchPage> {
     selectedSource.addListener(_onChanged);
     sourceTests.addListener(_onChanged);
     hideFailedSources.addListener(_onChanged);
+    sourceTesting.addListener(_onChanged);
   }
 
   void _onChanged() {
@@ -495,6 +534,7 @@ class _SearchPageState extends State<_SearchPage> {
     selectedSource.removeListener(_onChanged);
     sourceTests.removeListener(_onChanged);
     hideFailedSources.removeListener(_onChanged);
+    sourceTesting.removeListener(_onChanged);
     _controller.dispose();
     _focus.dispose();
     super.dispose();
@@ -612,6 +652,9 @@ class _SearchPageState extends State<_SearchPage> {
       'atmos': '全景声 Atmos',
     };
 
+    // 该源的真实上限，用于提醒
+    final probeChip = sourceTests.value[sourceKey(ref)]?.chip;
+
     final picked = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.white,
@@ -633,11 +676,14 @@ class _SearchPageState extends State<_SearchPage> {
                     color: Color(0xFF11151B)),
               ),
             ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
               child: Text(
-                '该音质取不到时会自动降级到更低一档',
-                style: TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8)),
+                probeChip == null
+                    ? '该音质取不到时会自动降级到更低一档'
+                    : '检测结果：${ref.label} 实际最高 $probeChip；取不到会自动降级',
+                style:
+                    const TextStyle(fontSize: 11.5, color: Color(0xFF9AA0A8)),
               ),
             ),
             for (final q in qs)
@@ -668,10 +714,128 @@ class _SearchPageState extends State<_SearchPage> {
     }
   }
 
-  Widget _sourceChips() {
-    final refs = visibleSources();
+  // ------------------------------------------------------------------ 音源选择
 
-    if (sourceList.value.isEmpty) {
+  Widget _chipBadge(String? chip) {
+    if (chip == null || chip.isEmpty) return const SizedBox.shrink();
+
+    final Color color;
+    if (chip == '仅MP3' || chip == '有损') {
+      color = const Color(0xFFB26A00);
+    } else if (chip == '假无损' || chip == '可疑') {
+      color = const Color(0xFFC0392B);
+    } else {
+      color = const Color(0xFF2E9E6B);
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(left: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        chip,
+        style: TextStyle(
+            fontSize: 9.5, fontWeight: FontWeight.w600, color: color),
+      ),
+    );
+  }
+
+  Widget _sourceTile(SourceRef r, {bool compact = false}) {
+    final on = r == selectedSource.value;
+    final broken = r.kind == 'error';
+    final t = sourceTests.value[sourceKey(r)];
+    final testing = t?.state == TestState.testing;
+    final chip = t?.chip;
+
+    final Color bg;
+    if (on) {
+      bg = broken ? const Color(0xFFC0392B) : const Color(0xFF2F6BFF);
+    } else {
+      bg = const Color(0xFFF4F6FA);
+    }
+
+    return GestureDetector(
+      onTap: () {
+        selectedSource.value = r;
+        setState(() => _sourcesExpanded = false);
+      },
+      child: Container(
+        margin: const EdgeInsets.only(right: 8, bottom: 8),
+        padding: EdgeInsets.symmetric(
+            horizontal: compact ? 10 : 11, vertical: compact ? 6 : 7),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: on
+                ? bg
+                : (broken ? const Color(0x33C0392B) : const Color(0x14000000)),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (testing)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: SizedBox(
+                  width: 11,
+                  height: 11,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      on ? Colors.white70 : const Color(0xFF9AA0A8),
+                    ),
+                  ),
+                ),
+              ),
+            Flexible(
+              child: Text(
+                r.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: compact ? 12 : 12.5,
+                  fontWeight: on ? FontWeight.w600 : FontWeight.w500,
+                  color: on ? Colors.white : const Color(0xFF5B6472),
+                ),
+              ),
+            ),
+            if (!testing && chip != null)
+              Padding(
+                padding: const EdgeInsets.only(left: 5),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: on
+                        ? Colors.white.withValues(alpha: 0.22)
+                        : const Color(0xFFE9EDF4),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    chip,
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w600,
+                      color: on ? Colors.white : const Color(0xFF6E7580),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sourceSelector() {
+    final all = sourceList.value;
+
+    if (all.isEmpty) {
       return GestureDetector(
         onTap: widget.onOpenSettings,
         behavior: HitTestBehavior.opaque,
@@ -691,48 +855,132 @@ class _SearchPageState extends State<_SearchPage> {
       );
     }
 
-    return SizedBox(
-      height: 34,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: refs.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (_, i) {
-          final r = refs[i];
-          final on = r == selectedSource.value;
-          final broken = r.kind == 'error';
-          return GestureDetector(
-            onTap: () => selectedSource.value = r,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: on
-                    ? (broken
-                        ? const Color(0xFFC0392B)
-                        : const Color(0xFF2F6BFF))
-                    : Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: on
-                      ? (broken
-                          ? const Color(0xFFC0392B)
-                          : const Color(0xFF2F6BFF))
-                      : const Color(0x14000000),
-                ),
-              ),
-              child: Text(
-                r.label,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: on ? FontWeight.w600 : FontWeight.w500,
-                  color: on ? Colors.white : const Color(0xFF5B6472),
-                ),
+    final vis = visibleSources();
+    final sel = selectedSource.value;
+    final expanded = _sourcesExpanded;
+
+    // 按插件分组
+    final groups = <String, List<SourceRef>>{};
+    for (final r in vis) {
+      groups.putIfAbsent(r.pluginId, () => []).add(r);
+    }
+
+    final showChip = vis.length > 1;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0x0F000000)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 折叠行：当前选中 + 展开按钮
+          GestureDetector(
+            onTap: showChip
+                ? () => setState(() => _sourcesExpanded = !expanded)
+                : null,
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: sel == null
+                          ? const Text('未选择音源',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: Color(0xFF9AA0A8)))
+                          : _sourceTile(sel, compact: true),
+                    ),
+                  ),
+                  if (sourceTesting.value)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6),
+                      child: SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 1.8),
+                      ),
+                    ),
+                  if (showChip)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: Icon(
+                        expanded
+                            ? CupertinoIcons.chevron_up
+                            : CupertinoIcons.chevron_down,
+                        size: 15,
+                        color: const Color(0xFF9AA0A8),
+                      ),
+                    ),
+                ],
               ),
             ),
-          );
-        },
+          ),
+
+          // 展开：按插件分组，一个插件一行标题，下面一行放平台
+          if (expanded) ...[
+            const Divider(height: 1, color: Color(0x0F000000)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 2),
+              child: Row(
+                children: [
+                  const Text('音源',
+                      style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF8B93A1))),
+                  const Spacer(),
+                  GestureDetector(
+                    onTap: sourceTesting.value ? null : testAllSources,
+                    behavior: HitTestBehavior.opaque,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 4),
+                      child: Text(
+                        sourceTesting.value ? '检测中…' : '重新检测',
+                        style: const TextStyle(
+                            fontSize: 11.5, color: Color(0xFF2F6BFF)),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            for (final entry in groups.entries)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.key,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 10.5, color: Color(0xFFA8AEB8)),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      children: [
+                        for (final r in entry.value) _sourceTile(r),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            if (groups.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: Text('所有平台都检测失败，已临时全部显示',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFFC0392B))),
+              ),
+            const SizedBox(height: 6),
+          ],
+        ],
       ),
     );
   }
@@ -842,7 +1090,7 @@ class _SearchPageState extends State<_SearchPage> {
                 },
               ),
               const SizedBox(height: 10),
-              _sourceChips(),
+              _sourceSelector(),
             ],
           ),
         ),
@@ -1572,7 +1820,7 @@ class _FilesPageState extends State<_FilesPage> {
 }
 
 // ---------------------------------------------------------------------------
-// 文件夹浏览器（自绘，遍历真实目录）
+// 文件夹浏览器
 // ---------------------------------------------------------------------------
 
 class _FolderPicker extends StatefulWidget {
@@ -1620,7 +1868,6 @@ class _FolderPickerState extends State<_FolderPicker> {
       }
     }
 
-    // 都不存在时，退到 App 外部私有目录
     try {
       final ext = await getExternalStorageDirectory();
       if (ext != null && await Directory(ext.path).exists()) {
@@ -1655,8 +1902,7 @@ class _FolderPickerState extends State<_FolderPicker> {
           out.add(e);
         }
       }
-      out.sort(
-          (a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+      out.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
 
       if (!mounted) return;
       setState(() {
@@ -1709,15 +1955,13 @@ class _FolderPickerState extends State<_FolderPicker> {
 
     return SafeArea(
       child: Container(
-        constraints: BoxConstraints(maxHeight: maxH),
+        height: maxH,
         decoration: const BoxDecoration(
           color: Color(0xFFF7F8FC),
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
         child: Column(
-          mainAxisSize: MainAxisSize.min,
           children: [
-            // 标题栏
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 16, 8, 8),
               child: Row(
@@ -1740,8 +1984,6 @@ class _FolderPickerState extends State<_FolderPicker> {
                 ],
               ),
             ),
-
-            // 当前路径
             Container(
               width: double.infinity,
               margin: const EdgeInsets.symmetric(horizontal: 16),
@@ -1758,7 +2000,6 @@ class _FolderPickerState extends State<_FolderPicker> {
                     fontSize: 11.5, height: 1.35, color: Color(0xFF5B6472)),
               ),
             ),
-
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
@@ -1766,8 +2007,6 @@ class _FolderPickerState extends State<_FolderPicker> {
                     style: const TextStyle(
                         fontSize: 11.5, color: Color(0xFFC0392B))),
               ),
-
-            // 目录列表
             Expanded(
               child: _busy
                   ? const Center(
@@ -1805,8 +2044,6 @@ class _FolderPickerState extends State<_FolderPicker> {
                       ],
                     ),
             ),
-
-            // 底部：新建 + 选择
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
               child: Column(
@@ -1979,7 +2216,6 @@ class _SettingsPageState extends State<_SettingsPage> {
     }
   }
 
-  /// 打开文件夹浏览器，选完直接保存
   Future<void> _browseDir() async {
     final picked = await showModalBottomSheet<String>(
       context: context,
@@ -2312,6 +2548,17 @@ class _SettingsPageState extends State<_SettingsPage> {
                       const TextStyle(fontSize: 13, color: Color(0xFF11151B)),
                 ),
               ),
+              if (t?.chip != null && state == TestState.ok)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Text(
+                    t!.chip!,
+                    style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: color),
+                  ),
+                ),
               if (state == TestState.testing)
                 const SizedBox(
                   width: 14,
