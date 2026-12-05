@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+env:
+  APP_NAME: "音乐"          # ← 想改软件名字，只改这一行
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,7 +30,7 @@ jobs:
       - name: 打印 Flutter 版本
         run: flutter --version
 
-      - name: 缓存签名密钥（保证每次签名一致，不用卸载重装）
+      - name: 缓存签名密钥
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
@@ -36,33 +39,39 @@ jobs:
       - name: 确保 SDK 36 已安装
         run: |
           yes 2>/dev/null | sdkmanager --install "platforms;android-36" >/dev/null 2>&1 || true
-          echo "done"
+          echo done
 
       - name: 在服务器上生成 android 工程
         run: |
           flutter create --platforms=android --project-name glass_music /tmp/scaffold
           cp -r /tmp/scaffold/android .
 
-      - name: 给 release 清单补权限
+      - name: 补权限 + 改应用名
         run: |
           python3 - <<'PY'
-          import io
+          import io, os, re
+
           p = 'android/app/src/main/AndroidManifest.xml'
           s = io.open(p, encoding='utf-8').read()
 
-          if 'MANAGE_EXTERNAL_STORAGE' in s:
-              print('权限已存在')
-          else:
+          if 'POST_NOTIFICATIONS' not in s:
               block = (
                   '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+                  '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
                   '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>\n'
                   '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n'
                   '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n'
                   '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n'
               )
               s = s.replace('<application', block + '    <application', 1)
-              io.open(p, 'w', encoding='utf-8').write(s)
-              print('已添加 5 个权限')
+              print('已补 6 个权限')
+          else:
+              print('权限已存在')
+
+          name = os.environ.get('APP_NAME', '音乐')
+          s = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % name, s, count=1)
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('应用名已设为:', name)
           PY
 
       - name: 拉依赖
@@ -71,39 +80,81 @@ jobs:
       - name: 兼容修补（compileSdk 36 / proguard）
         run: |
           set -e
-
-          echo "===== 1. proguard-android.txt -> proguard-android-optimize.txt ====="
+          echo "===== 1. proguard ====="
           grep -rl "proguard-android.txt" ~/.pub-cache/hosted/pub.dev/ 2>/dev/null | while read -r f; do
-            echo "patch proguard -> $f"
+            echo "patch -> $f"
             sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g' "$f"
           done
 
-          echo "===== 2. app 模块 compileSdk 提到 36 ====="
+          echo "===== 2. app compileSdk ====="
           for f in android/app/build.gradle.kts android/app/build.gradle; do
             [ -f "$f" ] || continue
             sed -i -E 's/compileSdk *= *flutter\.compileSdkVersion/compileSdk = 36/' "$f"
             sed -i -E 's/compileSdkVersion *=? *flutter\.compileSdkVersion/compileSdkVersion 36/' "$f"
             sed -i -E 's/compileSdk *= *[0-9]+/compileSdk = 36/' "$f"
             sed -i -E 's/compileSdkVersion +[0-9]+/compileSdkVersion 36/' "$f"
-            echo "--- $f ---"
             grep -n "compileSdk" "$f" || true
           done
 
-          echo "===== 3. 所有插件模块 compileSdk 提到 36 ====="
+          echo "===== 3. 插件 compileSdk ====="
           find ~/.pub-cache/hosted/pub.dev \( -path "*/android/build.gradle" -o -path "*/android/build.gradle.kts" \) | while read -r f; do
             if grep -qE "compileSdk" "$f"; then
               sed -i -E 's/compileSdkVersion +[0-9]+/compileSdkVersion 36/g' "$f"
               sed -i -E 's/compileSdk *= *[0-9]+/compileSdk = 36/g' "$f"
-              echo "patch compileSdk -> $f"
+              echo "patch -> $f"
             fi
           done
 
-          echo "===== 4. 抑制 AGP 的 compileSdk 未测试警告 ====="
+          echo "===== 4. gradle.properties ====="
           echo "android.suppressUnsupportedCompileSdk=36" >> android/gradle.properties
-          cat android/gradle.properties
 
-          echo "===== 5. 复查：下面应为「无」 ====="
-          grep -rn "compileSdkVersion 3[0-5]\b" ~/.pub-cache/hosted/pub.dev/*/android/build.gradle 2>/dev/null || echo "无"
+      - name: 开启 core library desugaring（通知插件必需）
+        run: |
+          python3 - <<'PY'
+          import io, os
+
+          def patch(p):
+              if not os.path.exists(p):
+                  print('跳过（不存在）:', p)
+                  return
+              s = io.open(p, encoding='utf-8').read()
+              if 'coreLibraryDesugaring' in s:
+                  print('已配置:', p)
+                  return
+
+              kts = p.endswith('.kts')
+              if kts:
+                  s = s.replace(
+                      'compileOptions {',
+                      'compileOptions {\n        isCoreLibraryDesugaringEnabled = true',
+                      1)
+                  s = s.rstrip() + (
+                      '\n\ndependencies {\n'
+                      '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n'
+                      '}\n')
+              else:
+                  s = s.replace(
+                      'compileOptions {',
+                      'compileOptions {\n        coreLibraryDesugaringEnabled true',
+                      1)
+                  s = s.rstrip() + (
+                      "\n\ndependencies {\n"
+                      "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n"
+                      "}\n")
+
+              io.open(p, 'w', encoding='utf-8').write(s)
+              print('已开启 desugaring:', p)
+
+          patch('android/app/build.gradle.kts')
+          patch('android/app/build.gradle')
+
+          print('=== 复查 ===')
+          for p in ['android/app/build.gradle.kts', 'android/app/build.gradle']:
+              if os.path.exists(p):
+                  for line in io.open(p, encoding='utf-8').read().splitlines():
+                      if 'esugar' in line:
+                          print(p, '|', line.strip())
+          PY
 
       - name: 关闭 release lint 检查
         run: |
@@ -112,20 +163,17 @@ jobs:
 
           def patch(path, block):
               if not os.path.exists(path):
-                  print('跳过（文件不存在）:', path)
-                  return
+                  print('跳过:', path); return
               s = io.open(path, encoding='utf-8').read()
               if 'abortOnError' in s:
-                  print('已存在 lint 配置:', path)
-                  return
+                  print('已存在:', path); return
               i = s.find('android {')
               if i < 0:
-                  print('没找到 android 块:', path)
-                  return
+                  print('没找到 android 块:', path); return
               j = i + len('android {')
               s = s[:j] + block + s[j:]
               io.open(path, 'w', encoding='utf-8').write(s)
-              print('已写入 lint 配置:', path)
+              print('已写入:', path)
 
           patch('android/app/build.gradle.kts',
                 '\n    lint {\n        abortOnError = false\n        checkReleaseBuilds = false\n    }')
@@ -133,9 +181,14 @@ jobs:
                 '\n    lintOptions {\n        abortOnError false\n        checkReleaseBuilds false\n    }')
           PY
 
-          echo "=== 复查 ==="
-          grep -n -A3 -E "lint|lintOptions" android/app/build.gradle.kts 2>/dev/null || true
-          grep -n -A3 -E "lint|lintOptions" android/app/build.gradle 2>/dev/null || true
+      - name: 生成应用图标
+        run: |
+          if [ -f assets/icon.png ]; then
+            echo "找到 assets/icon.png，开始生成图标"
+            dart run flutter_launcher_icons
+          else
+            echo "assets/icon.png 不存在，跳过图标生成（继续用默认图标）"
+          fi
 
       - name: 编译 release APK
         run: flutter build apk --release
