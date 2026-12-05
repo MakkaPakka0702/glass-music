@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
+import 'notifications.dart';
 import 'plugin_host.dart';
 import 'settings.dart';
 
@@ -115,7 +116,6 @@ class DownloadManager {
         return {'url': url, 'headers': const <String, dynamic>{}};
       }
 
-      // 网易云官方兜底：不需要任何第三方后端
       if (t.source.platform == 'wy') {
         final id = '${t.item['id'] ?? t.item['songmid'] ?? ''}';
         if (id.isNotEmpty) {
@@ -130,7 +130,6 @@ class DownloadManager {
       throw Exception(pluginError ?? '音源没有返回下载地址');
     }
 
-    // MusicFree 格式
     final src = await host.invoke(
       t.source.pluginId,
       'getMediaSource',
@@ -161,7 +160,6 @@ class DownloadManager {
     t.cancel = token;
 
     File? tmpFile;
-    File? finalFile;
 
     try {
       final resolved = await _resolveUrl(t);
@@ -209,7 +207,6 @@ class DownloadManager {
       while (await file.exists()) {
         file = File('${dir.path}/$base (${i++}).$ext');
       }
-      finalFile = file;
 
       final tmp = File('${file.path}.part');
       tmpFile = tmp;
@@ -230,11 +227,8 @@ class DownloadManager {
 
       // 官方兜底拿到的可能是极小的占位文件（VIP 歌曲）
       if (isFallback && got < 100 * 1024) {
-        try {
-          if (await tmp.exists()) await tmp.delete();
-        } catch (_) {}
-        throw Exception('该歌曲需要 VIP，网易云免费直链不可用')
-          ;
+        await _cleanup(tmp);
+        throw Exception('该歌曲需要 VIP，网易云免费直链不可用');
       }
 
       await tmp.rename(file.path);
@@ -243,12 +237,20 @@ class DownloadManager {
       t.progress = 1;
       t.status = DlStatus.done;
       _notify();
+
+      // 下载完成通知
+      try {
+        final name = t.artist.isEmpty ? t.title : '${t.artist} - ${t.title}';
+        await Notifications.instance.showDone(
+          title: '下载完成',
+          body: '$name（$ext）',
+        );
+      } catch (_) {}
     } on DioException catch (e) {
       await _cleanup(tmpFile);
       t.status = DlStatus.failed;
-      t.error = e.type == DioExceptionType.cancel
-          ? '已取消'
-          : (e.message ?? '$e');
+      t.error =
+          e.type == DioExceptionType.cancel ? '已取消' : (e.message ?? '$e');
       _notify();
     } catch (e) {
       await _cleanup(tmpFile);
@@ -277,8 +279,12 @@ class DownloadManager {
 
   static String _extOf(String contentType, String url) {
     if (contentType.contains('flac')) return 'flac';
-    if (contentType.contains('mpeg') || contentType.contains('mp3')) return 'mp3';
-    if (contentType.contains('mp4') || contentType.contains('m4a')) return 'm4a';
+    if (contentType.contains('mpeg') || contentType.contains('mp3')) {
+      return 'mp3';
+    }
+    if (contentType.contains('mp4') || contentType.contains('m4a')) {
+      return 'm4a';
+    }
     if (contentType.contains('aac')) return 'aac';
     if (contentType.contains('ogg')) return 'ogg';
     if (contentType.contains('wav')) return 'wav';

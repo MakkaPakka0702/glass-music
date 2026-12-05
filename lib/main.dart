@@ -10,9 +10,11 @@ import 'package:permission_handler/permission_handler.dart';
 
 import 'downloader.dart';
 import 'lossless_check.dart';
+import 'notifications.dart';
 import 'plugin_host.dart';
 import 'plugin_store.dart';
 import 'search_engine.dart';
+import 'search_history.dart';
 import 'settings.dart';
 
 final ValueNotifier<List<PluginFile>> pluginList =
@@ -25,7 +27,7 @@ final ValueNotifier<SourceRef?> selectedSource =
 /// 是否在搜索页隐藏「检测为不可用」的平台
 final ValueNotifier<bool> hideFailedSources = ValueNotifier<bool>(true);
 
-/// 是否有检测正在进行（用于显示转载提示）
+/// 是否有检测正在进行
 final ValueNotifier<bool> sourceTesting = ValueNotifier<bool>(false);
 
 // ---------------------------------------------------------------------------
@@ -70,7 +72,7 @@ String _chipOf(LosslessResult r) {
   }
 }
 
-/// 搜索结果里实际显示的源：隐藏检测失败的平台
+/// 搜索页实际显示的源：隐藏检测失败的平台
 List<SourceRef> visibleSources() {
   final all = sourceList.value;
   if (!hideFailedSources.value) return all;
@@ -359,6 +361,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LiquidGlassWidgets.initialize();
   await AppSettings.load();
+  await SearchHistory.load();
 
   runApp(
     LiquidGlassWidgets.wrap(
@@ -366,6 +369,11 @@ Future<void> main() async {
       child: const GlassMusicApp(),
     ),
   );
+
+  // 通知初始化放在首帧之后，不拖慢启动
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    Notifications.instance.init();
+  });
 }
 
 class GlassMusicApp extends StatelessWidget {
@@ -600,6 +608,8 @@ class _SearchPageState extends State<_SearchPage> {
         _results = items;
         _loading = false;
       });
+      // 搜索成功才记历史
+      SearchHistory.add(q);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -715,33 +725,6 @@ class _SearchPageState extends State<_SearchPage> {
   }
 
   // ------------------------------------------------------------------ 音源选择
-
-  Widget _chipBadge(String? chip) {
-    if (chip == null || chip.isEmpty) return const SizedBox.shrink();
-
-    final Color color;
-    if (chip == '仅MP3' || chip == '有损') {
-      color = const Color(0xFFB26A00);
-    } else if (chip == '假无损' || chip == '可疑') {
-      color = const Color(0xFFC0392B);
-    } else {
-      color = const Color(0xFF2E9E6B);
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(left: 5),
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Text(
-        chip,
-        style: TextStyle(
-            fontSize: 9.5, fontWeight: FontWeight.w600, color: color),
-      ),
-    );
-  }
 
   Widget _sourceTile(SourceRef r, {bool compact = false}) {
     final on = r == selectedSource.value;
@@ -865,7 +848,7 @@ class _SearchPageState extends State<_SearchPage> {
       groups.putIfAbsent(r.pluginId, () => []).add(r);
     }
 
-    final showChip = vis.length > 1;
+    final showToggler = vis.length > 1;
 
     return Container(
       decoration: BoxDecoration(
@@ -878,7 +861,7 @@ class _SearchPageState extends State<_SearchPage> {
         children: [
           // 折叠行：当前选中 + 展开按钮
           GestureDetector(
-            onTap: showChip
+            onTap: showToggler
                 ? () => setState(() => _sourcesExpanded = !expanded)
                 : null,
             behavior: HitTestBehavior.opaque,
@@ -905,7 +888,7 @@ class _SearchPageState extends State<_SearchPage> {
                         child: CircularProgressIndicator(strokeWidth: 1.8),
                       ),
                     ),
-                  if (showChip)
+                  if (showToggler)
                     Padding(
                       padding: const EdgeInsets.only(left: 4),
                       child: Icon(
@@ -921,7 +904,7 @@ class _SearchPageState extends State<_SearchPage> {
             ),
           ),
 
-          // 展开：按插件分组，一个插件一行标题，下面一行放平台
+          // 展开：按插件分组，一个插件一行标题，下面放平台
           if (expanded) ...[
             const Divider(height: 1, color: Color(0x0F000000)),
             Padding(
@@ -985,6 +968,70 @@ class _SearchPageState extends State<_SearchPage> {
     );
   }
 
+  // ------------------------------------------------------------------ 历史
+
+  Widget _historyView(List<String> hist) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
+      children: [
+        Row(
+          children: [
+            const Padding(
+              padding: EdgeInsets.only(left: 4),
+              child: Text(
+                '搜索历史',
+                style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF8B93A1)),
+              ),
+            ),
+            const Spacer(),
+            GestureDetector(
+              onTap: SearchHistory.clear,
+              behavior: HitTestBehavior.opaque,
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Text('清空',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF9AA0A8))),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final k in hist)
+              GestureDetector(
+                onTap: () {
+                  _controller.text = k;
+                  _runSearch();
+                },
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0x14000000)),
+                  ),
+                  child: Text(
+                    k,
+                    style: const TextStyle(
+                        fontSize: 12.5, color: Color(0xFF5B6472)),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------------ 结果
+
   Widget _body() {
     if (_loading) {
       return const Center(
@@ -1027,7 +1074,13 @@ class _SearchPageState extends State<_SearchPage> {
       );
     }
 
-    if (!_searched) return const _EmptyHint();
+    if (!_searched) {
+      return ValueListenableBuilder<List<String>>(
+        valueListenable: SearchHistory.items,
+        builder: (context, hist, _) =>
+            hist.isEmpty ? const _EmptyHint() : _historyView(hist),
+      );
+    }
 
     if (_results.isEmpty) {
       return const Center(
